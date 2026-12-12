@@ -52,7 +52,7 @@ telemetryRouter.post('/events', authOptional, async (req, res, next) => {
   try {
     const installId = String(req.body?.installId || '').trim().slice(0, 64)
     if (!installId) return res.status(400).json({ ok: false, error: '缺少 installId' })
-    if (!rateLimit(`telemetry:${normalizeIp(req)}`, 120, 60_000)) {
+    if (!await rateLimit(`telemetry:${normalizeIp(req)}`, 120, 60_000)) {
       return res.status(429).json({ ok: false, error: '上报过于频繁' })
     }
     const version = trim(req.body?.version, 32)

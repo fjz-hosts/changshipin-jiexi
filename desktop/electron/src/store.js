@@ -263,6 +263,122 @@ function normalizeDownloadList(raw, kind, max = MAX_SHORT_DOWNLOADS) {
   return out.slice(0, max)
 }
 
+// ---------------------------------------------------------------------------
+// v1.6：播放器偏好 / 线路记忆 / 追剧订阅 / 本地片库进度 / 长视频下载任务
+// ---------------------------------------------------------------------------
+const MAX_LINE_MEMORY = 300
+const MAX_LOCAL_PROGRESS = 300
+
+function normalizePlayerPrefs(raw) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const rate = Number(source.rate)
+  const volume = Number(source.volume)
+  return {
+    // 0.5× ~ 2×，非法值回到 1×
+    rate: Number.isFinite(rate) && rate >= 0.5 && rate <= 2 ? Math.round(rate * 100) / 100 : 1,
+    volume: Number.isFinite(volume) && volume >= 0 && volume <= 1 ? Math.round(volume * 100) / 100 : 1,
+    muted: Boolean(source.muted),
+    quality: cleanText(source.quality, 40),
+  }
+}
+
+// 每部剧上次解析成功的线路：下次直接从这条线路开始，少试错 5~15 秒
+function normalizeLineMemory(raw) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const entries = []
+  for (const [key, value] of Object.entries(source)) {
+    const lineId = cleanText(value?.lineId, 80)
+    const at = Number(value?.at) || 0
+    if (!key || !lineId) continue
+    entries.push([cleanText(key, 220), { lineId, at }])
+  }
+  entries.sort((left, right) => right[1].at - left[1].at)
+  return Object.fromEntries(entries.slice(0, MAX_LINE_MEMORY))
+}
+
+function normalizeFollow(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const url = cleanText(raw.url, 2000)
+  if (!/^https?:\/\//i.test(url)) return null
+  const title = cleanText(raw.title, 150)
+  const id = cleanText(raw.id, 200) || url
+  return {
+    id,
+    url,
+    platform: cleanText(raw.platform, 40),
+    title: title || '未命名剧集',
+    cover: cleanText(raw.cover, 1200),
+    seriesKey: cleanText(raw.seriesKey, 200),
+    lastCount: Math.max(0, Number(raw.lastCount) || 0),
+    lastEpisode: cleanText(raw.lastEpisode, 30),
+    lastCheckAt: Number(raw.lastCheckAt) || 0,
+    newCount: Math.max(0, Number(raw.newCount) || 0),
+    at: Number(raw.at) || Date.now(),
+  }
+}
+
+function normalizeFollows(raw) {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of raw) {
+    const normalized = normalizeFollow(item)
+    if (!normalized || seen.has(normalized.id)) continue
+    seen.add(normalized.id)
+    out.push(normalized)
+  }
+  return out.slice(0, 100)
+}
+
+function normalizeLocalProgress(raw) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const entries = []
+  for (const [file, value] of Object.entries(source)) {
+    const t = Math.max(0, Number(value?.t) || 0)
+    if (!file || !t) continue
+    entries.push([cleanText(file, 1200), { t, duration: Math.max(0, Number(value?.duration) || 0), at: Number(value?.at) || 0 }])
+  }
+  entries.sort((left, right) => right[1].at - left[1].at)
+  return Object.fromEntries(entries.slice(0, MAX_LOCAL_PROGRESS))
+}
+
+function normalizeDownloadTask(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const id = cleanText(raw.id, 80)
+  if (!id) return null
+  return {
+    id,
+    title: cleanText(raw.title, 150) || '视频',
+    platform: cleanText(raw.platform, 40),
+    lineName: cleanText(raw.lineName, 40),
+    url: cleanText(raw.url, 3000),
+    referer: cleanText(raw.referer, 3000),
+    dir: cleanText(raw.dir, 1200),
+    baseName: cleanText(raw.baseName, 200),
+    kind: cleanText(raw.kind, 20),
+    status: normalizeDownloadStatus(raw.status, 'interrupted'),
+    percent: Math.max(0, Math.min(100, Number(raw.percent) || 0)),
+    bytes: Math.max(0, Number(raw.bytes) || 0),
+    totalBytes: Math.max(0, Number(raw.totalBytes) || 0),
+    error: cleanText(raw.error, 200),
+    savedPath: cleanText(raw.savedPath, 1200),
+    at: Number(raw.at) || Date.now(),
+  }
+}
+
+function normalizeDownloadTasks(raw) {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of raw) {
+    const normalized = normalizeDownloadTask(item)
+    if (!normalized || seen.has(normalized.id)) continue
+    seen.add(normalized.id)
+    out.push(normalized)
+  }
+  return out.slice(0, 60)
+}
+
 // 上次没下完的任务在重启后已经没有了下载进程，标记成「已中断」而不是一直显示「下载中」
 function markDownloadsInterrupted(list) {
   return list.map((item) =>
@@ -317,6 +433,13 @@ class Store {
       autoFallback: true,
       closeToTray: false,
       lastUrl: '',
+      player: normalizePlayerPrefs(null),
+      lineMemory: {},
+      follows: [],
+      localProgress: {},
+      downloadTasks: [],
+      library: { roots: [], recent: [] },
+      syncAt: 0,
     }
   }
 
@@ -385,6 +508,24 @@ class Store {
         autoFallback: data.autoFallback !== false,
         closeToTray: data.closeToTray === true,
         lastUrl: typeof data.lastUrl === 'string' ? data.lastUrl : '',
+        player: normalizePlayerPrefs(data.player),
+        lineMemory: normalizeLineMemory(data.lineMemory),
+        follows: normalizeFollows(data.follows),
+        localProgress: normalizeLocalProgress(data.localProgress),
+        downloadTasks: normalizeDownloadTasks(data.downloadTasks).map((task) =>
+          task.status === 'running' || task.status === 'queued'
+            ? { ...task, status: 'interrupted', error: task.error || '程序重启后已中断，可继续下载' }
+            : task,
+        ),
+        library: {
+          roots: Array.isArray(data.library?.roots)
+            ? data.library.roots.map((root) => cleanText(root, 1200)).filter(Boolean).slice(0, 20)
+            : [],
+          recent: Array.isArray(data.library?.recent)
+            ? data.library.recent.map((file) => cleanText(file, 1200)).filter(Boolean).slice(0, 50)
+            : [],
+        },
+        syncAt: Number(data.syncAt) || 0,
       }
       if (!merged.lines.some((line) => line.id === merged.defaultLineId)) {
         merged.defaultLineId = merged.lines[0]?.id || ''
@@ -395,7 +536,29 @@ class Store {
     }
   }
 
+  // 播放进度、音量这类高频写入合并成一次落盘，避免每 8 秒同步重写整个 config.json
+  _writeSoon() {
+    if (this._writeTimer) return
+    this._writeTimer = setTimeout(() => {
+      this._writeTimer = null
+      this._write()
+    }, 150)
+    this._writeTimer.unref?.()
+  }
+
+  flush() {
+    if (this._writeTimer) {
+      clearTimeout(this._writeTimer)
+      this._writeTimer = null
+    }
+    this._write()
+  }
+
   _write() {
+    if (this._writeTimer) {
+      clearTimeout(this._writeTimer)
+      this._writeTimer = null
+    }
     try {
       fs.mkdirSync(this.dir, { recursive: true })
       const tmp = `${this.file}.tmp`
@@ -508,7 +671,7 @@ class Store {
     if (cover) item.cover = cover
     if (Number.isFinite(Number(entry.progress))) item.progress = Math.max(0, Number(entry.progress))
     if (Number.isFinite(Number(entry.duration))) item.duration = Math.max(0, Number(entry.duration))
-    this._write()
+    this._writeSoon()
     return this.snapshot().history
   }
 
@@ -706,6 +869,317 @@ class Store {
     }
     this._write()
     return { applied: builtin.length }
+  }
+
+  // -------------------------------------------------------------------------
+  // 播放器偏好（倍速 / 音量 / 清晰度）
+  // -------------------------------------------------------------------------
+  savePlayerPrefs(patch = {}) {
+    this.data.player = normalizePlayerPrefs({ ...this.data.player, ...patch })
+    this._writeSoon()
+    return this.data.player
+  }
+
+  playerPrefs() {
+    return normalizePlayerPrefs(this.data.player)
+  }
+
+  // -------------------------------------------------------------------------
+  // 每部剧上次成功的线路：seriesKey / 平台+剧名 都可能作为键
+  // -------------------------------------------------------------------------
+  rememberLine(key, lineId) {
+    const safeKey = cleanText(key, 220)
+    const safeLine = cleanText(lineId, 80)
+    if (!safeKey || !safeLine) return this.snapshot().lineMemory
+    const memory = { ...this.data.lineMemory, [safeKey]: { lineId: safeLine, at: Date.now() } }
+    this.data.lineMemory = normalizeLineMemory(memory)
+    this._writeSoon()
+    return this.snapshot().lineMemory
+  }
+
+  lineMemory() {
+    return this.data.lineMemory || {}
+  }
+
+  // -------------------------------------------------------------------------
+  // 追剧订阅
+  // -------------------------------------------------------------------------
+  listFollows() {
+    return this.data.follows || []
+  }
+
+  addFollow(entry = {}) {
+    const item = normalizeFollow({ ...entry, at: Date.now() })
+    if (!item) return { ok: false, error: '链接无效' }
+    const exists = (this.data.follows || []).find((old) => old.id === item.id)
+    if (exists) {
+      Object.assign(exists, item, { at: exists.at, newCount: exists.newCount })
+      this._writeSoon()
+      return { ok: true, duplicate: true, follows: this.data.follows }
+    }
+    this.data.follows = [item, ...(this.data.follows || [])].slice(0, 100)
+    this._writeSoon()
+    return { ok: true, follows: this.data.follows }
+  }
+
+  removeFollow(id) {
+    const target = cleanText(id, 200)
+    this.data.follows = (this.data.follows || []).filter((item) => item.id !== target)
+    this._writeSoon()
+    return this.data.follows
+  }
+
+  updateFollow(id, patch = {}) {
+    const target = cleanText(id, 200)
+    const item = (this.data.follows || []).find((old) => old.id === target)
+    if (!item) return this.data.follows
+    if (Number.isFinite(Number(patch.lastCount))) item.lastCount = Math.max(0, Number(patch.lastCount))
+    if (patch.lastEpisode !== undefined) item.lastEpisode = cleanText(patch.lastEpisode, 30)
+    if (Number.isFinite(Number(patch.newCount))) item.newCount = Math.max(0, Number(patch.newCount))
+    if (patch.cover !== undefined) item.cover = cleanText(patch.cover, 1200)
+    if (patch.title !== undefined) item.title = cleanText(patch.title, 150) || item.title
+    item.lastCheckAt = Number(patch.lastCheckAt) || Date.now()
+    this._writeSoon()
+    return this.data.follows
+  }
+
+  // -------------------------------------------------------------------------
+  // 本地片库：目录、最近播放、播放进度
+  // -------------------------------------------------------------------------
+  setLibraryRoots(roots) {
+    this.data.library = {
+      ...(this.data.library || { roots: [], recent: [] }),
+      roots: (Array.isArray(roots) ? roots : []).map((root) => cleanText(root, 1200)).filter(Boolean).slice(0, 20),
+    }
+    this._write()
+    return this.data.library
+  }
+
+  markRecentFile(file) {
+    const safe = cleanText(file, 1200)
+    if (!safe) return this.data.library
+    const lib = this.data.library || { roots: [], recent: [] }
+    lib.recent = [safe, ...(lib.recent || []).filter((item) => item !== safe)].slice(0, 50)
+    this.data.library = lib
+    this._writeSoon()
+    return lib
+  }
+
+  saveLocalProgress(file, state = {}) {
+    const safe = cleanText(file, 1200)
+    if (!safe) return this.data.localProgress
+    const t = Math.max(0, Number(state.t) || 0)
+    if (t < 5) {
+      delete this.data.localProgress[safe]
+    } else {
+      this.data.localProgress = normalizeLocalProgress({
+        ...this.data.localProgress,
+        [safe]: { t, duration: Math.max(0, Number(state.duration) || 0), at: Date.now() },
+      })
+    }
+    this._writeSoon()
+    return this.data.localProgress
+  }
+
+  removeLocalProgress(file) {
+    delete this.data.localProgress[cleanText(file, 1200)]
+    this._writeSoon()
+    return this.data.localProgress
+  }
+
+  // -------------------------------------------------------------------------
+  // 长视频下载任务（可续传）
+  // -------------------------------------------------------------------------
+  listDownloadTasks() {
+    return this.data.downloadTasks || []
+  }
+
+  saveDownloadTask(entry = {}) {
+    const item = normalizeDownloadTask(entry)
+    if (!item) return this.data.downloadTasks
+    const list = [...(this.data.downloadTasks || [])]
+    const index = list.findIndex((old) => old.id === item.id)
+    if (index >= 0) list[index] = { ...list[index], ...item, at: list[index].at || item.at }
+    else list.unshift(item)
+    this.data.downloadTasks = list.slice(0, 60)
+    this._writeSoon()
+    return this.data.downloadTasks
+  }
+
+  removeDownloadTask(id) {
+    const target = cleanText(id, 80)
+    this.data.downloadTasks = (this.data.downloadTasks || []).filter((item) => item.id !== target)
+    this._writeSoon()
+    return this.data.downloadTasks
+  }
+
+  // -------------------------------------------------------------------------
+  // 配置导出 / 导入（不含 Cookie、下载记录和登录态）
+  // -------------------------------------------------------------------------
+  exportData() {
+    const data = this.data
+    return {
+      format: 'changshipin-config',
+      version: 1,
+      app: CONFIG_VERSION,
+      exportedAt: new Date().toISOString(),
+      settings: {
+        autoUpdate: data.autoUpdate !== false,
+        autoFallback: data.autoFallback !== false,
+        autoLineTest: data.autoLineTest !== false,
+        closeToTray: data.closeToTray === true,
+      },
+      lines: data.lines,
+      defaultLineId: data.defaultLineId,
+      history: data.history,
+      shortHistory: data.shortHistory,
+      musicHistory: data.musicHistory,
+      musicFavorites: data.musicFavorites,
+      follows: data.follows,
+      player: data.player,
+      lineMemory: data.lineMemory,
+      library: { roots: data.library?.roots || [] },
+    }
+  }
+
+  importData(raw) {
+    if (!raw || typeof raw !== 'object') throw new Error('文件格式不正确')
+    if (raw.format && raw.format !== 'changshipin-config') throw new Error('不是本程序导出的配置文件')
+    let lines = null
+    if (Array.isArray(raw.lines) && raw.lines.length) {
+      lines = raw.lines.map(normalizeLine).filter(Boolean).slice(0, 200)
+      if (!lines.length) lines = null
+    }
+    if (lines) {
+      this.data.lines = lines
+      this.data.defaultLineId = lines.some((line) => line.id === raw.defaultLineId) ? raw.defaultLineId : lines[0].id
+    }
+    if (raw.settings && typeof raw.settings === 'object') {
+      const s = raw.settings
+      if (typeof s.autoUpdate === 'boolean') this.data.autoUpdate = s.autoUpdate
+      if (typeof s.autoFallback === 'boolean') this.data.autoFallback = s.autoFallback
+      if (typeof s.autoLineTest === 'boolean') this.data.autoLineTest = s.autoLineTest
+      if (typeof s.closeToTray === 'boolean') this.data.closeToTray = s.closeToTray
+    }
+    if (Array.isArray(raw.history)) this.data.history = normalizeHistory(raw.history)
+    if (Array.isArray(raw.shortHistory)) this.data.shortHistory = normalizeShortHistory(raw.shortHistory)
+    if (Array.isArray(raw.musicHistory)) this.data.musicHistory = normalizeMusicList(raw.musicHistory, MAX_MUSIC_HISTORY)
+    if (Array.isArray(raw.musicFavorites)) this.data.musicFavorites = normalizeMusicList(raw.musicFavorites, MAX_MUSIC_FAVORITES)
+    if (Array.isArray(raw.follows)) this.data.follows = normalizeFollows(raw.follows)
+    if (raw.player && typeof raw.player === 'object') this.data.player = normalizePlayerPrefs(raw.player)
+    if (raw.lineMemory && typeof raw.lineMemory === 'object') this.data.lineMemory = normalizeLineMemory(raw.lineMemory)
+    if (raw.library && Array.isArray(raw.library.roots)) this.setLibraryRoots(raw.library.roots)
+    this._write()
+    return { ok: true, snapshot: this.snapshot() }
+  }
+
+  // 跨设备同步：把服务器上的一份合并进来（同一部剧 / 同一首歌按时间取新的，收藏取并集）
+  mergeRemote(payload = {}) {
+    if (!payload || typeof payload !== 'object') return { ok: false, applied: 0 }
+    const mergeBy = (local, remote, keyOf, atOf, max) => {
+      const map = new Map()
+      for (const item of Array.isArray(local) ? local : []) {
+        const key = keyOf(item)
+        if (key) map.set(key, item)
+      }
+      for (const item of Array.isArray(remote) ? remote : []) {
+        const key = keyOf(item)
+        if (!key) continue
+        const old = map.get(key)
+        if (!old || (atOf(item) || 0) > (atOf(old) || 0)) map.set(key, item)
+      }
+      return [...map.values()].sort((left, right) => (atOf(right) || 0) - (atOf(left) || 0)).slice(0, max)
+    }
+
+    const before = {
+      history: this.data.history.length,
+      shortHistory: this.data.shortHistory.length,
+      musicFavorites: this.data.musicFavorites.length,
+      follows: (this.data.follows || []).length,
+    }
+
+    if (Array.isArray(payload.history)) {
+      this.data.history = normalizeHistory(
+        mergeBy(this.data.history, payload.history, (item) => cleanText(item?.url, 2000), (item) => item?.at, MAX_HISTORY),
+      )
+    }
+    if (Array.isArray(payload.shortHistory)) {
+      this.data.shortHistory = normalizeShortHistory(
+        mergeBy(
+          this.data.shortHistory,
+          payload.shortHistory,
+          (item) => cleanText(item?.url, 2000),
+          (item) => item?.at,
+          MAX_SHORT_HISTORY,
+        ),
+      )
+    }
+    if (Array.isArray(payload.musicFavorites)) {
+      this.data.musicFavorites = normalizeMusicList(
+        mergeBy(
+          this.data.musicFavorites,
+          payload.musicFavorites,
+          (item) => cleanText(item?.key, 200),
+          (item) => item?.at,
+          MAX_MUSIC_FAVORITES,
+        ),
+        MAX_MUSIC_FAVORITES,
+      )
+    }
+    if (Array.isArray(payload.musicHistory)) {
+      this.data.musicHistory = normalizeMusicList(
+        mergeBy(
+          this.data.musicHistory,
+          payload.musicHistory,
+          (item) => cleanText(item?.key, 200),
+          (item) => item?.at,
+          MAX_MUSIC_HISTORY,
+        ),
+        MAX_MUSIC_HISTORY,
+      )
+    }
+    if (Array.isArray(payload.follows)) {
+      const merged = mergeBy(
+        this.data.follows || [],
+        payload.follows,
+        (item) => cleanText(item?.id, 200),
+        (item) => item?.lastCheckAt || item?.at,
+        100,
+      ).map((item) => {
+        const old = (this.data.follows || []).find((entry) => entry.id === item.id)
+        return old
+          ? { ...item, lastCount: Math.max(old.lastCount || 0, item.lastCount || 0), newCount: Math.max(old.newCount || 0, item.newCount || 0) }
+          : item
+      })
+      this.data.follows = normalizeFollows(merged)
+    }
+    if (payload.lineMemory && typeof payload.lineMemory === 'object') {
+      const merged = { ...this.data.lineMemory }
+      for (const [key, value] of Object.entries(payload.lineMemory)) {
+        const local = merged[key]
+        if (!local || (Number(value?.at) || 0) > (Number(local?.at) || 0)) merged[key] = value
+      }
+      this.data.lineMemory = normalizeLineMemory(merged)
+    }
+    if (payload.player && typeof payload.player === 'object' && this.data.player?.rate === 1 && this.data.player?.volume === 1) {
+      // 本地还是默认值时才采纳远端的倍速 / 音量，避免覆盖刚调好的偏好
+      this.data.player = normalizePlayerPrefs(payload.player)
+    }
+
+    this._writeSoon()
+    return {
+      ok: true,
+      applied:
+        Math.max(0, this.data.history.length - before.history) +
+        Math.max(0, this.data.shortHistory.length - before.shortHistory) +
+        Math.max(0, this.data.musicFavorites.length - before.musicFavorites) +
+        Math.max(0, (this.data.follows || []).length - before.follows),
+    }
+  }
+
+  markSynced(at = Date.now()) {
+    this.data.syncAt = Number(at) || Date.now()
+    this._writeSoon()
   }
 }
 

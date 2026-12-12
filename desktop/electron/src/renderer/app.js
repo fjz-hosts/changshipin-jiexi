@@ -106,6 +106,10 @@
     playerPollBusy: false,
     lastWebviewSave: 0,
     lastWebviewProgress: 0,
+    webviewPlaying: false,
+    playerPrefs: { rate: 1, volume: 1, muted: false },
+    lastError: '',
+    errorCount: 0,
     guideNavTimer: 0,
     guideMode: 'image',
     guideVideoId: '',
@@ -1190,6 +1194,8 @@
       }
     }
     $('#live-dot').classList.remove('playing')
+    state.webviewPlaying = false
+    window.desktop.setPlaying(false).catch(() => {})
   }
 
   function showLoading(title, detail) {
@@ -1214,6 +1220,8 @@
   }
 
   function showError(title, detail) {
+    state.lastError = `${title}${detail ? `：${String(detail).slice(0, 240)}` : ''}`
+    state.errorCount = (Number(state.errorCount) || 0) + 1
     setView('error')
     $('#error-title').textContent = title
     $('#error-detail').textContent = detail
@@ -1222,6 +1230,26 @@
     setStatus(`解析失败：${title}`)
     setDownloadButton()
     updateNativeButton()
+  }
+
+  // 反馈时附带的现场信息：线路、URL、最近一次报错，作者一眼能定位
+  function diagnostics() {
+    const view = document.querySelector('.stage-view:not([hidden])')?.id || ''
+    const line = (state.config?.lines || []).find((item) => item.id === state.currentLineId)
+    return {
+      version: state.info?.version || '',
+      mode: state.mode,
+      view,
+      ua: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+      lineId: state.currentLineId || '',
+      lineName: line?.name || '',
+      url: state.currentVideoUrl || '',
+      title: state.currentTitle || '',
+      episode: state.currentEpisode || '',
+      lastError: state.lastError || '',
+      errorCount: state.errorCount || 0,
+      at: new Date().toISOString(),
+    }
   }
 
   function loadWebview(url) {
@@ -1288,10 +1316,170 @@
     video.onpause = save
   }
 
+  // ---------------------------------------------------------------------------
+  // 播放器偏好：倍速 / 音量 / 画中画 / 防休眠 / 系统媒体键
+  // ---------------------------------------------------------------------------
+  function updateSpeedLabel() {
+    const rate = Number(state.playerPrefs?.rate) || 1
+    const label = $('#pe-speed')
+    if (label) label.textContent = `${Number.isInteger(rate) ? rate.toFixed(1) : String(rate)}×`
+  }
+
+  function renderSpeedMenu() {
+    const menu = $('#pe-speed-menu')
+    if (!menu) return
+    const current = Number(state.playerPrefs?.rate) || 1
+    menu.innerHTML = [0.75, 1, 1.25, 1.5, 1.75, 2]
+      .map(
+        (rate) =>
+          `<button type="button" data-rate="${rate}" class="${Math.abs(rate - current) < 0.01 ? 'active' : ''}">${rate}×</button>`,
+      )
+      .join('')
+  }
+
+  function applyPlayerPrefs(video = $('#video')) {
+    if (!video) return
+    const prefs = state.playerPrefs || {}
+    try {
+      video.playbackRate = Math.min(2, Math.max(0.5, Number(prefs.rate) || 1))
+    } catch {
+      /* 个别流不支持改倍速 */
+    }
+    try {
+      const volume = Number(prefs.volume)
+      video.volume = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 1
+      video.muted = Boolean(prefs.muted)
+    } catch {
+      /* 忽略 */
+    }
+    updateSpeedLabel()
+  }
+
+  function setPlaybackRate(rate) {
+    const next = Math.min(2, Math.max(0.5, Number(rate) || 1))
+    state.playerPrefs = { ...(state.playerPrefs || {}), rate: next }
+    const video = $('#video')
+    try {
+      video.playbackRate = next
+    } catch {
+      /* 忽略 */
+    }
+    window.desktop.savePlayerPrefs({ rate: next }).catch(() => {})
+    updateSpeedLabel()
+    renderSpeedMenu()
+    toast(`播放速度 ${next}×`, 'ok', 1600)
+  }
+
+  async function togglePictureInPicture() {
+    const video = $('#video')
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture()
+      } else if (video.requestPictureInPicture) {
+        await video.requestPictureInPicture()
+      } else {
+        toast('当前视频还不能画中画，等画面出来后再试', 'warn')
+      }
+    } catch (error) {
+      toast(`画中画打开失败：${String(error?.message || error).slice(0, 60)}`, 'warn')
+    }
+  }
+
+  function seekBy(seconds) {
+    const video = $('#video')
+    if (!video || !Number.isFinite(video.duration)) return
+    video.currentTime = Math.min(video.duration - 1, Math.max(0, video.currentTime + seconds))
+    pushRemoteState()
+  }
+
+  function toggleVideoPlayback() {
+    const video = $('#video')
+    if ($('#view-video').hidden) return
+    if (video.paused) video.play().catch(() => {})
+    else video.pause()
+    pushRemoteState()
+  }
+
+  // 投屏页 / 手机遥控 / 系统媒体键共用一个入口
+  function handleRemoteCommand({ action, value } = {}) {
+    const video = $('#video')
+    if (action === 'next') {
+      seriesNav(1)
+      return
+    }
+    if (action === 'prev') {
+      seriesNav(-1)
+      return
+    }
+    if (action === 'fullscreen') {
+      toggleFullscreen()
+      return
+    }
+    if (action === 'stop') {
+      stopPlayback()
+      return
+    }
+    if ($('#view-video').hidden) return
+    if (action === 'toggle') toggleVideoPlayback()
+    else if (action === 'play') video.play().catch(() => {})
+    else if (action === 'pause') video.pause()
+    else if (action === 'back') seekBy(-10)
+    else if (action === 'forward') seekBy(10)
+    else if (action === 'seek') {
+      const target = Number(value)
+      if (Number.isFinite(target)) video.currentTime = Math.min(video.duration || target, Math.max(0, target))
+    }
+  }
+
+  // 手机遥控 / 投屏页读取的状态；每 2 秒推一次，电脑端换了视频电视端也能跟着换源
+  function pushRemoteState() {
+    try {
+      const video = $('#video')
+      const inVideoView = !$('#view-video').hidden
+      const title = cleanTitle(state.currentTitle) || state.currentTitle || ''
+      const playing = !video.paused || Boolean(state.webviewPlaying)
+      window.desktop.setPlaying(playing).catch(() => {})
+      window.desktop
+        .remoteState({
+          title: [title, state.currentEpisode].filter(Boolean).join(' ').slice(0, 120),
+          playing,
+          position: inVideoView ? Number(video.currentTime) || 0 : 0,
+          duration: inVideoView ? Number(video.duration) || 0 : 0,
+          canPrev: Boolean(state.series),
+          canNext: Boolean(state.series),
+        })
+        .catch(() => {})
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  // 每部剧上次成功的线路：下次直接从这条线路开始
+  function lineMemoryKeys(url, title) {
+    const keys = []
+    const platform = detectPlatform(url) || ''
+    try {
+      const parsed = new URL(url)
+      const path = `${parsed.pathname}${parsed.search}`
+      let id = ''
+      if (platform === 'mgtv') id = (path.match(/\/b\/(\d+)/) || [])[1] || ''
+      else if (platform === 'qq') id = (path.match(/\/cover\/([A-Za-z0-9]+)/) || [])[1] || ''
+      else if (platform === 'youku') id = (path.match(/id_([A-Za-z0-9=]+)/) || [])[1] || ''
+      else if (platform === 'iqiyi') id = (path.match(/\/a_([A-Za-z0-9]+)/) || [])[1] || ''
+      if (id) keys.push(`id:${platform}:${id}`)
+    } catch {
+      /* 非法地址 */
+    }
+    const base = cleanTitle(title)
+    if (base) keys.push(`t:${platform}:${base}`)
+    return keys
+  }
+
   function playStream(result) {
     stopPlayback()
     setView('video')
     const video = $('#video')
+    applyPlayerPrefs(video)
     const isHls = /\.m3u8([?#]|$)/i.test(result.original || result.playUrl)
     if (isHls && window.Hls && window.Hls.isSupported()) {
       const hls = new window.Hls({
@@ -1412,6 +1600,16 @@
     const view = activePlayerView()
     if (!view) return
     let action = ''
+    if (view === 'video' && (key === '>' || (event.shiftKey && key === '.'))) {
+      event.preventDefault()
+      setPlaybackRate((Number(state.playerPrefs?.rate) || 1) + 0.25)
+      return
+    }
+    if (view === 'video' && (key === '<' || (event.shiftKey && key === ','))) {
+      event.preventDefault()
+      setPlaybackRate((Number(state.playerPrefs?.rate) || 1) - 0.25)
+      return
+    }
     if (key === ' ' || key === 'Spacebar' || event.code === 'Space') action = 'toggle'
     else if (key === 'ArrowLeft') action = 'back'
     else if (key === 'ArrowRight') action = 'forward'
@@ -1458,6 +1656,7 @@
     }
     state.playerPollBusy = false
     const video = payload?.video
+    state.webviewPlaying = Boolean(video && !video.paused)
     if (!video || !(video.d > 5)) return
     const now = Date.now()
     if (now - state.lastWebviewSave > 8000 && video.t > 3 && (!video.paused || Math.abs(video.t - state.lastWebviewProgress) > 1)) {
@@ -2422,7 +2621,7 @@
       return
     }
     if (!result?.ok) {
-      toast(result?.error || '删除失败', 'error')
+      toast(`${result?.error || '删除失败'}（记录已保留，可关掉占用该文件的程序后重试，或在文件夹里手动删除）`, 'error', 8000)
       return
     }
     state.shortQueue = state.shortQueue.filter((entry) => shortQueueItemId(entry) !== id)
@@ -2882,7 +3081,24 @@
       platformKey && cmsPlatforms.has(platformKey) ? ordered.find((line) => line.kind === 'cms' && !isDead(line)) : null
     // 默认线路被设成资源站时，其他平台（搜狐等）不要跟着走资源站，按普通线路顺序来
     const preferred = ordered.find((line) => line.id === primaryId)
-    const primary = platformNative || cmsLine || (preferred && preferred.kind !== 'cms' ? preferred : null) || ordered.find((line) => line.kind !== 'cms') || ordered[0]
+    // 上次这部剧在哪个线路上成功过：优先从它开始，避免每集都从头试错
+    let rememberedLine = null
+    for (const key of lineMemoryKeys(videoUrl, state.currentTitle)) {
+      const remembered = state.config?.lineMemory?.[key]?.lineId
+      if (!remembered) continue
+      const hit = ordered.find((line) => line.id === remembered && !isDead(line))
+      if (hit) {
+        rememberedLine = hit
+        break
+      }
+    }
+    const primary =
+      rememberedLine ||
+      platformNative ||
+      cmsLine ||
+      (preferred && preferred.kind !== 'cms' ? preferred : null) ||
+      ordered.find((line) => line.kind !== 'cms') ||
+      ordered[0]
     const chain = [primary, ...ordered.filter((line) => line.id !== primary.id)]
     return state.config?.autoFallback === false ? [primary] : chain
   }
@@ -3124,6 +3340,14 @@
     updateNativeButton()
     state.lineStatus[line.id] = { ok: true, ms: null, note: '上次解析成功' }
     renderLineList()
+    // 记住这部剧这次成功的线路：下一集直接从它开始
+    const memoryKeys = lineMemoryKeys(state.currentVideoUrl, title)
+    if (memoryKeys.length) {
+      const memory = { ...(state.config.lineMemory || {}) }
+      for (const key of memoryKeys) memory[key] = { lineId: line.id, at: Date.now() }
+      state.config.lineMemory = memory
+      for (const key of memoryKeys) window.desktop.rememberLine({ key, lineId: line.id }).catch(() => {})
+    }
     clearRunWatchdog()
     state.running = false
     try {
@@ -4862,6 +5086,156 @@
       else toast(`创建失败：${result?.error || '未知错误'}`, 'error')
     })
 
+    // -------------------------------------------------------------------------
+    // 数据备份 / 跨设备同步 / 下载任务（可续传）/ 便携模式提示
+    // -------------------------------------------------------------------------
+    const TASK_STATUS_TEXT = {
+      running: '下载中',
+      done: '已完成',
+      interrupted: '已中断',
+      failed: '失败',
+      paused: '已暂停',
+    }
+
+    async function renderDownloadTasks() {
+      const box = $('#download-task-list')
+      if (!box) return
+      let tasks = []
+      try {
+        tasks = (await window.desktop.downloadTasks()) || []
+      } catch {
+        tasks = []
+      }
+      if (!tasks.length) {
+        box.innerHTML = '<div class="settings-note" style="margin:0">没有未完成的下载。下载长视频时如果中断，这里可以点「续传」接着下。</div>'
+        return
+      }
+      box.innerHTML = tasks
+        .map((task) => {
+          const bits = [
+            TASK_STATUS_TEXT[task.status] || task.status,
+            task.percent ? `${Math.round(task.percent)}%` : '',
+            task.lineName || '',
+          ].filter(Boolean)
+          return `<div class="task-row" data-id="${escapeHtml(task.id)}">
+            <div class="task-row-main">
+              <div class="task-row-title" title="${escapeHtml(task.title)}">${escapeHtml(task.title)}</div>
+              <div class="task-row-meta">${escapeHtml(bits.join(' · '))}${task.error ? ` · ${escapeHtml(task.error)}` : ''}</div>
+            </div>
+            <button class="ghost-sm" data-act="resume">续传</button>
+            <button class="ghost-sm" data-act="remove">移除</button>
+          </div>`
+        })
+        .join('')
+    }
+
+    $('#download-task-list')?.addEventListener('click', async (event) => {
+      const button = event.target.closest('button[data-act]')
+      if (!button) return
+      const row = button.closest('.task-row')
+      const id = row?.dataset.id
+      if (!id) return
+      button.disabled = true
+      try {
+        if (button.dataset.act === 'resume') {
+          const result = await window.desktop.downloadTaskResume(id)
+          if (result?.ok) toast('已开始续传，进度可在下载按钮上看到', 'ok')
+          else if (result?.exists) toast('文件已存在，任务已移出列表', 'ok')
+          else toast(`续传失败：${result?.error || '未知原因'}`, 'error', 5000)
+        } else {
+          await window.desktop.downloadTaskRemove(id)
+        }
+      } finally {
+        renderDownloadTasks()
+      }
+    })
+
+    $('#btn-resume-all')?.addEventListener('click', async () => {
+      const tasks = (await window.desktop.downloadTasks()) || []
+      let started = 0
+      for (const task of tasks) {
+        if (task.status === 'done') continue
+        const result = await window.desktop.downloadTaskResume(task.id)
+        if (result?.ok) started += 1
+      }
+      toast(started ? `已开始续传 ${started} 个任务` : '没有可续传的任务', started ? 'ok' : 'warn')
+      renderDownloadTasks()
+    })
+
+    $('#btn-clear-tasks')?.addEventListener('click', async () => {
+      const tasks = (await window.desktop.downloadTasks()) || []
+      for (const task of tasks) {
+        if (task.status === 'running') continue
+        await window.desktop.downloadTaskRemove(task.id)
+      }
+      toast('已清理未完成任务', 'ok')
+      renderDownloadTasks()
+    })
+
+    $('#btn-export-config')?.addEventListener('click', async () => {
+      const result = await window.desktop.exportConfig()
+      if (result?.ok) toast(`配置已导出到 ${result.path}`, 'ok', 5200)
+      else if (!result?.canceled) toast(`导出失败：${result?.error || '未知原因'}`, 'error')
+    })
+
+    $('#btn-import-config')?.addEventListener('click', async () => {
+      const result = await window.desktop.importConfig()
+      if (result?.ok) {
+        toast('配置已导入，重启后全部生效', 'ok', 5200)
+        setTimeout(() => window.location.reload(), 1200)
+      } else if (!result?.canceled) {
+        toast(`导入失败：${result?.error || '未知原因'}`, 'error', 5200)
+      }
+    })
+
+    async function refreshSyncNote() {
+      const note = $('#sync-note')
+      if (!note) return
+      const stateInfo = await window.desktop.syncState().catch(() => null)
+      if (!stateInfo || stateInfo.enabled === false) {
+        note.textContent = '登录后会自动同步观看历史、追剧和设置到其他设备；未登录时只保存在本机。'
+        return
+      }
+      const at = stateInfo.at ? new Date(stateInfo.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
+      note.textContent = [
+        at ? `上次同步 ${at}` : '还没同步过',
+        stateInfo.error ? `（${stateInfo.error}）` : '',
+        stateInfo.pending ? '有改动等待同步' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')
+    }
+
+    $('#btn-sync-now')?.addEventListener('click', async () => {
+      const button = $('#btn-sync-now')
+      button.disabled = true
+      const result = await window.desktop.syncNow().catch((error) => ({ ok: false, error: String(error?.message || error) }))
+      button.disabled = false
+      if (result?.ok) toast('同步完成', 'ok')
+      else toast(`同步失败：${result?.error || result?.reason || '请先登录'}`, 'warn', 5000)
+      refreshSyncNote()
+    })
+
+    window.desktop
+      .appMode?.()
+      .then((mode) => {
+        const note = $('#app-mode-note')
+        if (!note || !mode) return
+        note.textContent = mode.portable
+          ? `便携模式：配置、缓存和下载记录都保存在 ${mode.userDataDir}，换电脑拷贝整个文件夹即可。`
+          : `当前为安装模式，数据保存在 ${mode.userDataDir}。把 portable.json 放到程序目录可切换为便携模式。`
+      })
+      .catch(() => {})
+
+    renderDownloadTasks()
+    refreshSyncNote()
+    setInterval(refreshSyncNote, 60000)
+
+    // 手机遥控点通知 / 托盘「打开追剧」时回到对应剧集
+    window.desktop.onFollowOpen?.(({ url } = {}) => {
+      if (url) startParse({ lineId: $('#line-select').value, url })
+    })
+
     // 工具栏快捷键 & 主进程菜单事件
     document.addEventListener('keydown', (event) => {
       // 播放器自己处于网页全屏时，Esc 先退出视频全屏（不直接退出软件影院模式）
@@ -4947,6 +5321,74 @@
       event.preventDefault()
       seriesNav(next ? 1 : -1)
     })
+
+    // 播放器浮层：倍速菜单 / 画中画 / 追剧
+    $('#pe-speed')?.addEventListener('click', (event) => {
+      event.stopPropagation()
+      renderSpeedMenu()
+      const menu = $('#pe-speed-menu')
+      if (menu) menu.hidden = !menu.hidden
+    })
+    $('#pe-speed-menu')?.addEventListener('click', (event) => {
+      const btn = event.target.closest('button[data-rate]')
+      if (!btn) return
+      event.stopPropagation()
+      $('#pe-speed-menu').hidden = true
+      setPlaybackRate(btn.dataset.rate)
+    })
+    document.addEventListener('click', () => {
+      const menu = $('#pe-speed-menu')
+      if (menu) menu.hidden = true
+    })
+    $('#pe-pip')?.addEventListener('click', (event) => {
+      event.stopPropagation()
+      togglePictureInPicture()
+    })
+    $('#pe-follow')?.addEventListener('click', (event) => {
+      event.stopPropagation()
+      window.FollowsUI?.toggleCurrent?.()
+    })
+
+    // 播放状态同步：防休眠、系统媒体键、手机遥控页面
+    let prefsSaveTimer = 0
+    const videoEl = $('#video')
+    if (videoEl) {
+      const savePrefsSoon = () => {
+        clearTimeout(prefsSaveTimer)
+        prefsSaveTimer = setTimeout(() => {
+          state.playerPrefs = { ...(state.playerPrefs || {}), volume: videoEl.volume, muted: videoEl.muted, rate: videoEl.playbackRate }
+          window.desktop
+            .savePlayerPrefs({ volume: videoEl.volume, muted: videoEl.muted, rate: videoEl.playbackRate })
+            .catch(() => {})
+        }, 700)
+      }
+      videoEl.addEventListener('play', () => {
+        window.desktop.setPlaying(true).catch(() => {})
+        pushRemoteState()
+      })
+      videoEl.addEventListener('pause', () => {
+        window.desktop.setPlaying(false).catch(() => {})
+        pushRemoteState()
+        savePrefsSoon()
+      })
+      videoEl.addEventListener('ended', () => {
+        window.desktop.setPlaying(false).catch(() => {})
+        pushRemoteState()
+      })
+      videoEl.addEventListener('volumechange', savePrefsSoon)
+      videoEl.addEventListener('ratechange', () => {
+        state.playerPrefs = { ...(state.playerPrefs || {}), rate: videoEl.playbackRate }
+        updateSpeedLabel()
+        savePrefsSoon()
+      })
+      videoEl.addEventListener('loadedmetadata', () => applyPlayerPrefs(videoEl))
+    }
+
+    window.desktop.onPlayerMedia?.(({ command } = {}) => handleRemoteCommand({ action: command }))
+    window.desktop.onPlayerRemote?.((payload = {}) => handleRemoteCommand(payload))
+
+    // 手机遥控读的状态：常驻推送，页面一打开就能看到当前进度
+    setInterval(pushRemoteState, 2000)
 
     window.desktop.onPasteParse(async () => {
       try {
@@ -5126,6 +5568,9 @@
         if (gate && gate.ok === false) return
       }
       state.config = await window.desktop.getConfig()
+      state.playerPrefs = { ...state.playerPrefs, ...(state.config.player || {}) }
+      renderSpeedMenu()
+      updateSpeedLabel()
       $('#version-text').textContent = `v${state.info.version}`
       $('#set-version').textContent = `v${state.info.version}`
       state.currentLineId = state.config.defaultLineId
@@ -5235,6 +5680,17 @@
     resolveShortFromUrl,
     renderShortQueue,
     showError,
+    toast,
+    diagnostics,
+    // 供全局搜索 / 片库 / 追剧等独立模块调用
+    playUrl: (url, extra = {}) => startParse({ lineId: $('#line-select').value, url, ...extra }),
+    openPlatformSearch: (query) => {
+      openSearchModal()
+      if (query) {
+        $('#search-input').value = query
+        submitSearch()
+      }
+    },
     isNightParseWindow,
     getShortResult: () => state.shortResult,
     openCast: openCastModal,

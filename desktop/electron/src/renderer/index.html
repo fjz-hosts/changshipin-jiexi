@@ -125,6 +125,8 @@
             登录与限制
           </button>
           <button class="ghost-btn long-only" id="btn-lines">线路管理</button>
+          <button class="ghost-btn long-only" id="btn-library" title="管理已下载的视频">片库</button>
+          <button class="ghost-btn long-only" id="btn-follows" title="追剧订阅与新集提醒">追剧</button>
           <button class="ghost-btn" id="btn-settings">设置</button>
         </div>
       </header>
@@ -372,6 +374,7 @@
             </svg>
             <span>搜索</span>
           </button>
+          <button class="mini-btn" id="music-playlist-import" type="button" title="粘贴网易云 / QQ 音乐歌单链接，整单导入">导入歌单</button>
         </div>
 
         <div class="music-workspace">
@@ -578,6 +581,12 @@
 
             <div class="stage-view video-view" id="view-video" hidden>
               <video id="video" controls playsinline preload="metadata"></video>
+              <div class="player-extra" id="player-extra">
+                <button class="pe-btn" id="pe-speed" type="button" title="播放速度（Shift + &gt; / &lt;）">1.0×</button>
+                <div class="pe-menu" id="pe-speed-menu" hidden></div>
+                <button class="pe-btn" id="pe-pip" type="button" title="画中画，边看边做别的事">画中画</button>
+                <button class="pe-btn" id="pe-follow" type="button" title="加入追剧订阅，更新后提醒">追剧</button>
+              </div>
             </div>
 
             <div class="stage-view webview-view" id="view-webview" hidden>
@@ -828,6 +837,25 @@
             <div class="row-btns">
               <button class="ghost-sm" id="btn-open-downloads">打开下载目录</button>
             </div>
+            <div class="settings-group">下载任务（可续传）</div>
+            <div class="settings-note">
+              断网、退出程序、手动取消都不会丢：已经下好的分片留在 .partial 目录里，点「继续」从断点接着下。
+            </div>
+            <div class="task-list" id="download-task-list"></div>
+            <div class="row-btns">
+              <button class="ghost-sm" id="btn-resume-all">继续全部</button>
+              <button class="ghost-sm" id="btn-clear-tasks">清空已完成 / 失效任务</button>
+            </div>
+            <div class="settings-group">数据备份与同步</div>
+            <div class="settings-note" id="sync-note">
+              登录账号后会自动同步观看进度、长 / 短视频历史、音乐收藏和追剧订阅；不登录只保存在本机。
+            </div>
+            <div class="row-btns">
+              <button class="ghost-sm" id="btn-export-config">导出配置</button>
+              <button class="ghost-sm" id="btn-import-config">导入配置</button>
+              <button class="ghost-sm" id="btn-sync-now">立即同步</button>
+            </div>
+            <div class="settings-note" id="app-mode-note"></div>
             <div class="settings-group">其它</div>
             <p class="hint">
               内置浏览器的登录状态会保留，已登录会员可以选用「官网页面（会员登录）」线路直接播放原片，不经过第三方解析。
@@ -1670,5 +1698,8 @@
     <script src="admin-panel.js"></script>
     <script src="account-ui.js"></script>
     <script src="app.js"></script>
+    <script src="library.js"></script>
+    <script src="follows.js"></script>
+    <script src="search.js"></script>
   </body>
 </html>

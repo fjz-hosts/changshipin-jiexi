@@ -21,13 +21,16 @@ const MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
 const STREAM_PATHS = new Set(['/stream', '/stream.m3u8', '/stream.mp4'])
 
 class StreamProxy {
-  constructor({ onRequest = null } = {}) {
+  constructor({ onRequest = null, onRemote = null, getRemoteState = null } = {}) {
     this.server = null
     this.port = 0
     this.token = crypto.randomBytes(9).toString('hex')
     this.session = null
     this.hlsBody = null
     this.onRequest = typeof onRequest === 'function' ? onRequest : null
+    // 手机遥控：投屏页把播放 / 暂停 / 选集指令回传给主进程，再转给渲染进程
+    this.onRemote = typeof onRemote === 'function' ? onRemote : null
+    this.getRemoteState = typeof getRemoteState === 'function' ? getRemoteState : null
   }
 
   get base() {
@@ -112,6 +115,64 @@ class StreamProxy {
       this._serveMirror(response, url)
       return
     }
+    // 手机遥控：读取电脑端播放状态 / 下发控制指令
+    if (url.pathname === '/rc/state') {
+      if (url.searchParams.get('t') !== this.token) {
+        this._fail(response, 403, 'forbidden')
+        return
+      }
+      const state = typeof this.getRemoteState === 'function' ? this.getRemoteState() : null
+      const buffer = Buffer.from(JSON.stringify({ ok: true, state: state || {} }), 'utf8')
+      response.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': buffer.length,
+        'cache-control': 'no-store',
+      })
+      response.end(buffer)
+      return
+    }
+    if (url.pathname === '/rc/cmd' && (request.method === 'POST' || request.method === 'GET')) {
+      if (url.searchParams.get('t') !== this.token) {
+        this._fail(response, 403, 'forbidden')
+        return
+      }
+      const chunk = await new Promise((resolve) => {
+        let body = ''
+        request.on('data', (part) => {
+          body += part
+          if (body.length > 4096) request.destroy()
+        })
+        request.on('end', () => resolve(body))
+        request.on('error', () => resolve(''))
+      })
+      let action = ''
+      let value = null
+      try {
+        const parsed = chunk ? JSON.parse(chunk) : {}
+        action = String(parsed.action || '')
+        value = parsed.value === undefined ? null : parsed.value
+      } catch {
+        action = String(url.searchParams.get('a') || '')
+      }
+      const allowed = new Set(['toggle', 'play', 'pause', 'back', 'forward', 'next', 'prev', 'seek', 'fullscreen'])
+      if (!allowed.has(action)) {
+        this._fail(response, 400, 'unknown action')
+        return
+      }
+      try {
+        this.onRemote?.({ action, value })
+      } catch {
+        /* 忽略 */
+      }
+      const buffer = Buffer.from(JSON.stringify({ ok: true }), 'utf8')
+      response.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': buffer.length,
+        'cache-control': 'no-store',
+      })
+      response.end(buffer)
+      return
+    }
     if (url.pathname === '/hls.min.js') {
       this._serveHls(response)
       return
@@ -171,7 +232,7 @@ class StreamProxy {
     const rawTitle = String(url.searchParams.get('n') || '').slice(0, 120)
     const title = rawTitle || '音视频解析投屏'
     const isHls = url.searchParams.get('ty') === 'hls'
-    const html = mirrorPageHtml(title, isHls)
+    const html = mirrorPageHtml(title, isHls, this.token)
     const buffer = Buffer.from(html, 'utf8')
     response.writeHead(200, {
       'content-type': 'text/html; charset=utf-8',
@@ -350,7 +411,7 @@ function mirrorEscape(text) {
  * 电视 / 平板 / 笔记本浏览器里的播放页。
  * 只用相对地址（/stream、/hls.min.js），所以页面在任何局域网设备上打开都能自己拉流。
  */
-function mirrorPageHtml(title, isHls) {
+function mirrorPageHtml(title, isHls, token = '') {
   const safeTitle = mirrorEscape(title || '音视频解析投屏')
   return `<!doctype html>
 <html lang="zh-CN">
@@ -372,6 +433,13 @@ function mirrorPageHtml(title, isHls) {
   .start:hover { border-color: #37e08b; color: #37e08b; }
   .tip { position: absolute; left: 50%; bottom: 26px; transform: translateX(-50%); max-width: 86%; padding: 10px 16px; border-radius: 10px; background: rgba(255,100,112,.14); border: 1px solid rgba(255,100,112,.4); color: #ffb2b8; font-size: 13px; line-height: 1.7; }
   footer { flex: none; padding: 10px 22px 14px; font-size: 12px; color: rgba(233,238,247,.5); }
+  /* 手机遥控条：默认悬浮在底部，全屏播放时也能点 */
+  .rc { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 10000; display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 999px; background: rgba(8,13,22,.82); border: 1px solid rgba(255,255,255,.12); backdrop-filter: blur(10px); box-shadow: 0 8px 30px rgba(0,0,0,.45); transition: opacity .25s; }
+  .rc button { width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(255,255,255,.14); background: rgba(255,255,255,.06); color: #e9eef7; font-size: 17px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+  .rc button:hover { border-color: #37e08b; color: #37e08b; }
+  .rc button.main { width: 52px; height: 52px; background: rgba(55,224,139,.16); border-color: rgba(55,224,139,.5); color: #37e08b; font-size: 21px; }
+  .rc .rc-state { margin: 0 6px; font-size: 12px; color: rgba(233,238,247,.72); white-space: nowrap; max-width: 42vw; overflow: hidden; text-overflow: ellipsis; }
+  body.idle .rc { opacity: .25; }
   /* 开始播放后隐藏页头 / 页脚，视频铺满整个屏幕；全屏 API 生效后地址栏也会收起 */
   body.playing header, body.playing footer { display: none; }
   body.playing .player { position: fixed; inset: 0; z-index: 9999; }
@@ -389,12 +457,21 @@ function mirrorPageHtml(title, isHls) {
   <button class="start" id="start" type="button">▶ 全屏播放</button>
   <div class="tip" id="tip" hidden></div>
 </div>
-<footer>由电脑上的「音视频解析」投屏 · 请保持电脑端程序运行并停留在当前视频，关闭后本页会停止播放</footer>
+<div class="rc" id="rc">
+  <button id="rc-prev" type="button" title="上一集">⏮</button>
+  <button id="rc-back" type="button" title="后退 10 秒">−10</button>
+  <button id="rc-toggle" class="main" type="button" title="播放 / 暂停">⏯</button>
+  <button id="rc-forward" type="button" title="前进 10 秒">+10</button>
+  <button id="rc-next" type="button" title="下一集">⏭</button>
+  <span class="rc-state" id="rc-state">连接中…</span>
+</div>
+<footer>由电脑上的「音视频解析」投屏 · 手机可当遥控器：暂停 / 快进 / 上下集 · 关闭后本页会停止播放</footer>
 <script src="/hls.min.js"></script>
 <script>
 (function () {
   var params = new URLSearchParams(location.search)
   var hlsMode = params.get('ty') === 'hls'
+  var token = params.get('t') || ''
   params.delete('n')
   params.delete('ty')
   var src = '/stream?' + params.toString()
@@ -402,7 +479,83 @@ function mirrorPageHtml(title, isHls) {
   var start = document.getElementById('start')
   var tip = document.getElementById('tip')
   var hls = null
+  var rcState = document.getElementById('rc-state')
+  var currentSrc = src
   function showTip(text) { tip.hidden = false; tip.textContent = text }
+
+  // ---------- 手机遥控 ----------
+  function sendCmd(action, value) {
+    try {
+      fetch('/rc/cmd?t=' + encodeURIComponent(token), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: action, value: value }),
+      }).catch(function () {})
+    } catch (error) {}
+  }
+  function applyCmd(action, value) {
+    if (action === 'toggle') {
+      if (video.paused) { var p = video.play(); if (p && p.catch) p.catch(function () {}) } else { video.pause() }
+    } else if (action === 'play') {
+      var p2 = video.play(); if (p2 && p2.catch) p2.catch(function () {})
+    } else if (action === 'pause') {
+      video.pause()
+    } else if (action === 'back') {
+      video.currentTime = Math.max(0, video.currentTime - 10)
+    } else if (action === 'forward') {
+      video.currentTime = Math.min(video.duration || 1e9, video.currentTime + 10)
+    } else if (action === 'seek' && isFinite(Number(value))) {
+      video.currentTime = Math.max(0, Number(value))
+    }
+    if (action === 'toggle') document.body.classList.add('playing')
+  }
+  function command(action, value) {
+    sendCmd(action, value)
+    applyCmd(action, value)
+  }
+  var buttons = [
+    ['rc-prev', 'prev'], ['rc-next', 'next'], ['rc-back', 'back'],
+    ['rc-forward', 'forward'], ['rc-toggle', 'toggle'],
+  ]
+  buttons.forEach(function (item) {
+    var node = document.getElementById(item[0])
+    if (!node) return
+    node.addEventListener('click', function () {
+      // 上下集由电脑端切换，本页跟着电脑端的新地址走
+      if (item[1] === 'prev' || item[1] === 'next') sendCmd(item[1])
+      else command(item[1])
+    })
+  })
+  function sameTarget(left, right) {
+    try {
+      return new URL(left, location.href).searchParams.get('u') === new URL(right, location.href).searchParams.get('u')
+    } catch (error) {
+      return left === right
+    }
+  }
+  function loadSrc(next) {
+    currentSrc = next
+    if (hls) {
+      hls.loadSource(next)
+      if (hls.startLoad) hls.startLoad()
+    } else {
+      video.src = next
+    }
+  }
+  function pollRemote() {
+    fetch('/rc/state?t=' + encodeURIComponent(token), { cache: 'no-store' })
+      .then(function (response) { return response.json() })
+      .then(function (data) {
+        var state = (data && data.state) || {}
+        rcState.textContent = state.title
+          ? state.title + (state.playing ? ' · 播放中' : ' · 已暂停')
+          : '电脑端未在播放'
+        if (state.stream && !sameTarget(state.stream, currentSrc)) loadSrc(state.stream)
+      })
+      .catch(function () { rcState.textContent = '电脑端已断开' })
+  }
+  setInterval(pollRemote, 3000)
+  setTimeout(pollRemote, 600)
   function enterFullscreen() {
     // iOS Safari 不支持元素全屏，但支持视频原生全屏；其他浏览器用 Fullscreen API。
     if (video.webkitEnterFullscreen) {

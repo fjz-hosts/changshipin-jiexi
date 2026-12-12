@@ -21,9 +21,19 @@ feedbackRouter.post('/', authRequired, async (req, res, next) => {
     const nps = Number(req.body?.nps) || 0
     if (content.length < 5) return fail(res, 400, '反馈内容至少 5 个字')
     if (content.length > 2000) return fail(res, 400, '反馈内容最多 2000 个字')
+    // 客户端现场信息（线路、URL、最近一次报错）只保留必要字段，最多 4KB
+    let context = null
+    if (req.body?.context && typeof req.body.context === 'object') {
+      try {
+        const text = JSON.stringify(req.body.context)
+        if (Buffer.byteLength(text, 'utf8') <= 4096) context = text
+      } catch {
+        context = null
+      }
+    }
     const row = await one(
-      `INSERT INTO feedback (user_id, email, type, rating, nps, content, contact, version, os)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, created_at`,
+      `INSERT INTO feedback (user_id, email, type, rating, nps, content, contact, version, os, context)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id, created_at`,
       [
         req.user.id,
         req.user.email,
@@ -34,6 +44,7 @@ feedbackRouter.post('/', authRequired, async (req, res, next) => {
         contact || null,
         version || null,
         os || null,
+        context,
       ],
     )
     res.json({ ok: true, id: row.id, createdAt: row.created_at })

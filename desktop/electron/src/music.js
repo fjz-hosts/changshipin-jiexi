@@ -1478,6 +1478,101 @@ class MusicDownloadManager {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 歌单导入：粘贴网易云 / QQ 音乐歌单链接，整单加进播放列表
+// ---------------------------------------------------------------------------
+function parsePlaylistUrl(rawUrl) {
+  const url = String(rawUrl || '').trim()
+  const netease = url.match(/music\.163\.com\/(?:#\/)?(?:playlist|discover\/toplist)[/?].*?[?&]?id=(\d+)/i) || url.match(/music\.163\.com\/playlist\/(\d+)/i)
+  if (netease) return { platform: 'netease', id: netease[1] }
+  const qq = url.match(/y\.qq\.com\/n\/ryqq\/playlist\/(\d+)/i) || url.match(/[?&]disstid=(\d+)/i)
+  if (qq) return { platform: 'qq', id: qq[1] }
+  return null
+}
+
+function neteaseSong(song) {
+  const album = song.album || song.al || {}
+  const artists = song.artists || song.ar || []
+  return {
+    platform: 'netease',
+    platformName: '网易云音乐',
+    id: String(song.id),
+    title: clean(song.name, 150),
+    artist: clean(artists.map((item) => item.name).filter(Boolean).join(' / '), 150),
+    album: clean(album.name, 120),
+    cover: clean(album.picUrl || album.pic_url || '', 1000),
+    duration: Math.round((Number(song.duration || song.dt) || 0) / 1000),
+    vip: Number(song.fee) !== 0 && Number(song.fee) !== 8,
+  }
+}
+
+async function neteasePlaylist(id, { cookie = '' } = {}) {
+  // v6 详情接口一次能拿到整张歌单（含前 1000 首）
+  const url = `https://music.163.com/api/v6/playlist/detail?id=${encodeURIComponent(id)}&n=1000&s=0`
+  const result = await requestJson(url, { headers: { ...NETEASE_HEADERS, ...cookieHeader(cookie) } })
+  const playlist = result.json?.playlist
+  if (!playlist) throw new Error(`歌单读取失败（HTTP ${result.status}）`)
+  const tracks = playlist.tracks || []
+  return {
+    platform: 'netease',
+    platformName: '网易云音乐',
+    id: String(playlist.id || id),
+    title: clean(playlist.name, 150) || '网易云歌单',
+    cover: clean(playlist.coverImgUrl, 1000),
+    total: Number(playlist.trackCount) || tracks.length,
+    songs: tracks.filter((song) => song && song.id).map(neteaseSong),
+  }
+}
+
+function qqPlaylistSong(song) {
+  const singers = song.singer || []
+  const albumMid = song.album?.mid || song.albummid || ''
+  return {
+    platform: 'qq',
+    platformName: 'QQ 音乐',
+    id: String(song.songmid || song.mid || ''),
+    title: clean(song.songname || song.name || song.title, 150),
+    artist: clean(singers.map((item) => item.name).filter(Boolean).join(' / '), 150),
+    album: clean(song.albumname || song.album?.name || '', 120),
+    cover: albumMid ? `https://y.gtimg.cn/music/photo_new/T002R300x300M000${albumMid}.jpg` : '',
+    duration: Math.round(Number(song.interval) || 0),
+    vip: Number(song.pay?.pay_play) === 1,
+  }
+}
+
+async function qqPlaylist(id, { cookie = '' } = {}) {
+  const url =
+    'https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0' +
+    `&disstid=${encodeURIComponent(id)}&format=json&g_tk=5381&loginUin=0&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0`
+  const result = await requestJson(url, {
+    headers: {
+      'user-agent': UA,
+      referer: 'https://y.qq.com/',
+      ...cookieHeader(cookie),
+    },
+  })
+  const cd = result.json?.cdlist?.[0]
+  if (!cd) throw new Error(`歌单读取失败（HTTP ${result.status}）`)
+  const songs = (cd.songlist || []).filter((song) => song && (song.songmid || song.mid))
+  return {
+    platform: 'qq',
+    platformName: 'QQ 音乐',
+    id: String(cd.disstid || id),
+    title: clean(cd.dissname, 150) || 'QQ 音乐歌单',
+    cover: clean(cd.logo, 1000),
+    total: Number(cd.songnum) || songs.length,
+    songs: songs.map(qqPlaylistSong),
+  }
+}
+
+async function importPlaylist({ url, cookie = '' } = {}) {
+  const parsed = parsePlaylistUrl(url)
+  if (!parsed) throw new Error('只支持网易云 / QQ 音乐歌单链接')
+  const playlist = parsed.platform === 'netease' ? await neteasePlaylist(parsed.id, { cookie }) : await qqPlaylist(parsed.id, { cookie })
+  if (!playlist.songs.length) throw new Error('歌单里没有可播放的歌曲')
+  return playlist
+}
+
 module.exports = {
   MUSIC_PLATFORMS,
   platformByKey,
@@ -1488,4 +1583,6 @@ module.exports = {
   qishuiTrackId,
   MusicDownloadManager,
   formatDuration,
+  parsePlaylistUrl,
+  importPlaylist,
 }

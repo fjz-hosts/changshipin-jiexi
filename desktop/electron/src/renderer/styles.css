@@ -4725,3 +4725,228 @@ body.mode-short.browser-open .short-panel {
   font-size: 12.5px;
   text-align: center;
 }
+
+/* ===========================================================================
+   v1.6 新增：播放器倍速 / 片库 / 追剧 / 全局搜索 / 下载任务
+   =========================================================================== */
+.video-view { position: relative; }
+.player-extra {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  opacity: 0.18;
+  transition: opacity 0.2s;
+}
+.video-view:hover .player-extra,
+.player-extra:focus-within { opacity: 1; }
+.pe-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(8, 13, 22, 0.72);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+}
+.pe-btn:hover { border-color: var(--accent); color: var(--accent); }
+.pe-menu {
+  position: absolute;
+  top: 36px;
+  right: 0;
+  min-width: 112px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: rgba(10, 16, 26, 0.96);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5);
+  z-index: 8;
+}
+.pe-menu button {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.pe-menu button:hover,
+.pe-menu button.active { background: rgba(55, 224, 139, 0.14); color: var(--accent); }
+
+/* ---- 通用浮层（片库 / 追剧 / 搜索） ---- */
+.csp-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+  background: rgba(3, 6, 11, 0.72);
+  backdrop-filter: blur(6px);
+}
+.csp-modal {
+  width: min(1080px, 94vw);
+  height: min(720px, 88vh);
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  border: 1px solid var(--line-strong);
+  background: linear-gradient(180deg, #0b1220, #070b12);
+  box-shadow: 0 30px 90px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+}
+.csp-modal-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.csp-modal-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.csp-modal-head .spacer { flex: 1; }
+.csp-close {
+  width: 30px; height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.csp-close:hover { color: var(--text); border-color: var(--line-strong); }
+.csp-modal-body { flex: 1; min-height: 0; display: flex; }
+.csp-empty { margin: auto; color: var(--muted); font-size: 13px; text-align: center; line-height: 1.9; }
+
+/* ---- 本地片库 ---- */
+.lib-list {
+  width: 360px;
+  flex: none;
+  border-right: 1px solid var(--line);
+  overflow: auto;
+  padding: 10px;
+}
+.lib-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.lib-item:hover { background: rgba(255, 255, 255, 0.04); }
+.lib-item.active { background: rgba(55, 224, 139, 0.1); border-color: rgba(55, 224, 139, 0.3); }
+.lib-item-main { flex: 1; min-width: 0; }
+.lib-item-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-item-meta { margin-top: 3px; font-size: 11.5px; color: var(--faint); }
+.lib-side {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.lib-player { position: relative; flex: 1; min-height: 0; background: #000; display: flex; align-items: center; justify-content: center; }
+.lib-player video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+.lib-subtitle {
+  position: absolute;
+  left: 50%;
+  bottom: 56px;
+  transform: translateX(-50%);
+  max-width: 86%;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  font-size: 17px;
+  line-height: 1.5;
+  text-align: center;
+  text-shadow: 0 1px 2px #000;
+  pointer-events: none;
+  white-space: pre-line;
+}
+.lib-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+.lib-foot .spacer { flex: 1; }
+.lib-actions { display: flex; gap: 8px; flex-wrap: wrap; padding: 10px 16px; border-top: 1px solid var(--line); }
+
+/* ---- 追剧订阅 ---- */
+.follow-list { flex: 1; overflow: auto; padding: 12px 16px; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; align-content: start; }
+.follow-card {
+  display: flex;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.follow-cover { width: 62px; height: 84px; flex: none; border-radius: 8px; background: rgba(255, 255, 255, 0.06); object-fit: cover; }
+.follow-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.follow-title { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.follow-meta { font-size: 11.5px; color: var(--faint); }
+.follow-badge { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; color: var(--accent); border: 1px solid rgba(55, 224, 139, 0.4); }
+.follow-actions { margin-top: auto; display: flex; gap: 6px; }
+
+/* ---- 全局搜索 ---- */
+.search-box { padding: 18px 22px 8px; }
+.search-input {
+  width: 100%;
+  height: 46px;
+  padding: 0 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  font-size: 15px;
+  outline: none;
+}
+.search-input:focus { border-color: var(--accent); }
+.search-results { flex: 1; overflow: auto; padding: 6px 12px 16px; }
+.search-group { padding: 10px 10px 4px; font-size: 11px; letter-spacing: 0.08em; color: var(--faint); }
+.search-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+}
+.search-row:hover, .search-row.active { background: rgba(55, 224, 139, 0.1); }
+.search-row-main { flex: 1; min-width: 0; }
+.search-row-title { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-row-sub { font-size: 11.5px; color: var(--faint); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-kbd { padding: 1px 6px; border-radius: 5px; border: 1px solid var(--line); font-size: 10.5px; color: var(--faint); }
+
+/* ---- 下载任务列表 ---- */
+.task-list { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 10px; }
+.task-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 12px;
+}
+.task-row-main { flex: 1; min-width: 0; }
+.task-row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-row-meta { margin-top: 2px; color: var(--faint); font-size: 11px; }
+.task-row .ghost-sm { flex: none; }

@@ -329,7 +329,7 @@ adminRouter.get('/feedback', async (req, res, next) => {
       AND ($2::text = '' OR f.content ILIKE '%' || $2::text || '%' OR COALESCE(f.email, '') ILIKE '%' || $2::text || '%')`
     const [rows, total] = await Promise.all([
       many(
-        `SELECT f.id, f.email, f.type, f.rating, f.nps, f.content, f.contact, f.version, f.os,
+        `SELECT f.id, f.email, f.type, f.rating, f.nps, f.content, f.contact, f.version, f.os, f.context,
                 f.status, f.admin_reply, f.replied_at, f.created_at, u.username,
                 (SELECT count(*)::int FROM feedback_replies r WHERE r.feedback_id = f.id) AS replies
          FROM feedback f LEFT JOIN users u ON u.id = f.user_id

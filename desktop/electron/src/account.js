@@ -360,7 +360,15 @@ class AccountManager {
     return { ok: true }
   }
 
-  logout() {
+  async logout() {
+    // 通知服务端把 token 作废（token_version +1），其他设备的旧 token 也一起失效
+    if (this.token) {
+      try {
+        await this.request('/api/auth/logout', { method: 'POST', timeout: 4000 })
+      } catch {
+        /* 离线退出时忽略 */
+      }
+    }
     this.token = ''
     this.user = null
     this.savedAt = 0

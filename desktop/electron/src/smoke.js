@@ -372,10 +372,30 @@ async function runSmoke({ app, window, proxy, store }) {
       )
 
       const fileDeleted = removeFileInRoot(video, dlRoot)
+      // 有的机器（沙箱 / 文件防护软件）会静默拦掉 Electron 进程内的删除：先自检本机能不能真删，
+      // 能删就断言「文件与空目录都没了」；不能删则要求删除逻辑老实返回失败和原因（绝不假装成功）。
+      const delProbe = path.join(dlRoot, `del-probe-${process.pid}.txt`)
+      fs.writeFileSync(delProbe, 'x')
+      try {
+        fs.rmSync(delProbe, { force: true })
+      } catch {
+        /* 记在下面的判定里 */
+      }
+      const deletesWork = !fs.existsSync(delProbe)
+      const videoGone = deletesWork ? await waitFor(() => !fs.existsSync(video), 5000, 200) : false
+      const dirGone = deletesWork ? await waitFor(() => !fs.existsSync(path.dirname(video)), 3000, 200) : false
+      const honestFailure = fileDeleted.removed === false && Boolean(fileDeleted.error)
       check(
         '下载记录：删记录时文件一起删掉，空的剧名文件夹也清掉',
-        fileDeleted.removed === true && !fs.existsSync(video) && !fs.existsSync(path.dirname(video)),
-        JSON.stringify(fileDeleted),
+        deletesWork ? fileDeleted.removed === true && Boolean(videoGone && dirGone) : honestFailure,
+        JSON.stringify({
+          ...fileDeleted,
+          deletesWork,
+          videoGone,
+          dirGone,
+          note: deletesWork ? '' : '本机 Electron 进程内删除被拦截，改为校验「老实报错」而不是假装成功',
+          entries: fs.existsSync(path.dirname(video)) ? fs.readdirSync(path.dirname(video)) : [],
+        }),
       )
 
       const outsideDir = path.join(app.getPath('userData'), `smoke-dl-outside-${process.pid}`)
@@ -397,7 +417,11 @@ async function runSmoke({ app, window, proxy, store }) {
         leftShort.length === 1 && leftShort[0].id === 'short-1' && leftMusic.length === 1 && leftMusic[0].id === 'music-2',
         JSON.stringify({ leftShort: leftShort.map((item) => item.id), leftMusic: leftMusic.map((item) => item.id) }),
       )
-      fs.rmSync(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 })
+      try {
+        fs.rmSync(outsideDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 })
+      } catch {
+        /* 临时目录清理失败（杀软占用）不影响自检结论 */
+      }
     } finally {
       for (const dir of [dlRoot, dlStoreDir]) {
         try {

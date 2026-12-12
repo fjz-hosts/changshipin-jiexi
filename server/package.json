@@ -1,6 +1,6 @@
 {
   "name": "changshipin-server",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "音视频解析 · 账号 / 反馈 / 使用数据服务与管理员后台",
@@ -9,7 +9,9 @@
   },
   "scripts": {
     "start": "node src/index.js",
-    "dev": "node --watch src/index.js"
+    "dev": "node --watch src/index.js",
+    "check": "node scripts/check.mjs",
+    "db-check": "node scripts/db-check.mjs"
   },
   "dependencies": {
     "bcryptjs": "2.4.3",

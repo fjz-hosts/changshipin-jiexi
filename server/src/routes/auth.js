@@ -26,10 +26,10 @@ function fail(res, status, error) {
 
 async function issueCode({ email, purpose, req }) {
   const ip = normalizeIp(req)
-  if (!rateLimit(`code:email:${email}`, 1, 60_000)) {
+  if (!await rateLimit(`code:email:${email}`, 1, 60_000)) {
     return { error: '验证码发送太频繁，请 60 秒后再试' }
   }
-  if (!rateLimit(`code:ip:${ip}`, 10, 60_000)) {
+  if (!await rateLimit(`code:ip:${ip}`, 10, 60_000)) {
     return { error: '请求过于频繁，请稍后再试' }
   }
   const code = generateCode()
@@ -87,12 +87,14 @@ authRouter.post('/register/send-code', async (req, res, next) => {
   try {
     const email = normalizeEmail(req.body?.email)
     if (!isEmail(email)) return fail(res, 400, '请输入有效的邮箱地址')
-    if (!rateLimit(`reg-ip:${normalizeIp(req)}`, 10, 3_600_000)) return fail(res, 429, '注册请求过多，请稍后再试')
+    if (!await rateLimit(`reg-ip:${normalizeIp(req)}`, 10, 3_600_000)) return fail(res, 429, '注册请求过多，请稍后再试')
     const exists = await one('SELECT id FROM users WHERE email = $1', [email])
-    if (exists) return fail(res, 409, '该邮箱已注册，请直接登录')
-    const result = await issueCode({ email, purpose: 'register', req })
-    if (result.error) return fail(res, 429, result.error)
-    res.json({ ok: true, ttlMinutes: result.ttlMinutes })
+    // 已注册邮箱也返回同样的结果，只是不发信；防止被用来枚举账号
+    if (!exists) {
+      const result = await issueCode({ email, purpose: 'register', req })
+      if (result.error) return fail(res, 429, result.error)
+    }
+    res.json({ ok: true, ttlMinutes: CODE_TTL_MINUTES, message: '如果该邮箱可以注册，验证码已发送' })
   } catch (error) {
     next(error)
   }
@@ -133,7 +135,7 @@ authRouter.post('/login', async (req, res, next) => {
     const account = String(req.body?.account || '').trim()
     const password = String(req.body?.password || '')
     if (!account || !password) return fail(res, 400, '请输入账号和密码')
-    if (!rateLimit(`login:${normalizeIp(req)}`, 20, 600_000)) return fail(res, 429, '尝试次数过多，请 10 分钟后再试')
+    if (!await rateLimit(`login:${normalizeIp(req)}`, 20, 600_000)) return fail(res, 429, '尝试次数过多，请 10 分钟后再试')
     const user = await one('SELECT * FROM users WHERE email = $1 OR username = $1', [normalizeEmail(account)])
     if (!user) {
       await logFailure(req, account, '账号不存在')
@@ -159,11 +161,12 @@ authRouter.post('/login/send-code', async (req, res, next) => {
     const email = normalizeEmail(req.body?.email)
     if (!isEmail(email)) return fail(res, 400, '请输入有效的邮箱地址')
     const user = await one('SELECT id, status FROM users WHERE email = $1', [email])
-    if (!user) return fail(res, 404, '该邮箱尚未注册')
-    if (!user.status) return fail(res, 403, '账号已被禁用，请联系管理员')
-    const result = await issueCode({ email, purpose: 'login', req })
-    if (result.error) return fail(res, 429, result.error)
-    res.json({ ok: true, ttlMinutes: result.ttlMinutes })
+    // 账号是否存在都返回同一句话，避免账号枚举
+    if (user && user.status) {
+      const result = await issueCode({ email, purpose: 'login', req })
+      if (result.error) return fail(res, 429, result.error)
+    }
+    res.json({ ok: true, ttlMinutes: CODE_TTL_MINUTES, message: '如果该邮箱已注册，验证码已发送' })
   } catch (error) {
     next(error)
   }
@@ -175,11 +178,11 @@ authRouter.post('/login/code', async (req, res, next) => {
     const email = normalizeEmail(req.body?.email)
     const code = String(req.body?.code || '').trim()
     if (!isEmail(email) || !code) return fail(res, 400, '请输入邮箱和验证码')
-    if (!rateLimit(`login-code:${normalizeIp(req)}`, 20, 600_000)) return fail(res, 429, '尝试次数过多，请稍后再试')
+    if (!await rateLimit(`login-code:${normalizeIp(req)}`, 20, 600_000)) return fail(res, 429, '尝试次数过多，请稍后再试')
     const user = await one('SELECT * FROM users WHERE email = $1', [email])
-    if (!user) return fail(res, 404, '该邮箱尚未注册')
     const verified = await verifyCode({ email, purpose: 'login', code })
-    if (verified.error) return fail(res, 400, verified.error)
+    if (!verified.ok) return fail(res, 400, verified.error)
+    if (!user) return fail(res, 401, '邮箱或验证码不正确')
     if (!user.status) return fail(res, 403, '账号已被禁用，请联系管理员')
     await finishLogin(req, res, user, req.body, email)
   } catch (error) {
@@ -193,10 +196,11 @@ authRouter.post('/password/send-code', async (req, res, next) => {
     const email = normalizeEmail(req.body?.email)
     if (!isEmail(email)) return fail(res, 400, '请输入有效的邮箱地址')
     const user = await one('SELECT id FROM users WHERE email = $1', [email])
-    if (!user) return fail(res, 404, '该邮箱尚未注册')
-    const result = await issueCode({ email, purpose: 'reset', req })
-    if (result.error) return fail(res, 429, result.error)
-    res.json({ ok: true, ttlMinutes: result.ttlMinutes })
+    if (user) {
+      const result = await issueCode({ email, purpose: 'reset', req })
+      if (result.error) return fail(res, 429, result.error)
+    }
+    res.json({ ok: true, ttlMinutes: CODE_TTL_MINUTES, message: '如果该邮箱已注册，验证码已发送' })
   } catch (error) {
     next(error)
   }
@@ -211,11 +215,14 @@ authRouter.post('/password/reset', async (req, res, next) => {
     if (!isEmail(email)) return fail(res, 400, '请输入有效的邮箱地址')
     if (password.length < 6 || password.length > 64) return fail(res, 400, '密码长度需要 6–64 位')
     const verified = await verifyCode({ email, purpose: 'reset', code })
-    if (verified.error) return fail(res, 400, verified.error)
+    if (!verified.ok) return fail(res, 400, verified.error)
     const user = await one('SELECT id FROM users WHERE email = $1', [email])
-    if (!user) return fail(res, 404, '该邮箱尚未注册')
+    if (!user) return fail(res, 400, '验证码已失效，请重新获取')
     const hash = await bcrypt.hash(password, 10)
-    await query('UPDATE users SET password_hash = $2 WHERE id = $1', [user.id, hash])
+    await query('UPDATE users SET password_hash = $2, token_version = COALESCE(token_version, 0) + 1 WHERE id = $1', [
+      user.id,
+      hash,
+    ])
     res.json({ ok: true })
   } catch (error) {
     next(error)
@@ -243,13 +250,22 @@ authRouter.post('/password/change', authRequired, async (req, res, next) => {
     if (newPassword.length < 6 || newPassword.length > 64) return fail(res, 400, '新密码长度需要 6–64 位')
     if (!(await bcrypt.compare(oldPassword, req.user.password_hash))) return fail(res, 400, '原密码不正确')
     const hash = await bcrypt.hash(newPassword, 10)
-    await query('UPDATE users SET password_hash = $2 WHERE id = $1', [req.user.id, hash])
+    await query('UPDATE users SET password_hash = $2, token_version = COALESCE(token_version, 0) + 1 WHERE id = $1', [
+      req.user.id,
+      hash,
+    ])
     res.json({ ok: true })
   } catch (error) {
     next(error)
   }
 })
 
-authRouter.post('/logout', (_req, res) => {
-  res.json({ ok: true })
+// 退出登录：token_version +1，所有旧 token（含其他设备）立即失效
+authRouter.post('/logout', authRequired, async (req, res, next) => {
+  try {
+    await query('UPDATE users SET token_version = COALESCE(token_version, 0) + 1 WHERE id = $1', [req.user.id])
+    res.json({ ok: true })
+  } catch (error) {
+    next(error)
+  }
 })

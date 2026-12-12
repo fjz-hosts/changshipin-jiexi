@@ -499,6 +499,7 @@
         rating: rating >= 1 && rating <= 5 ? rating : null,
         contact: $('#fb-contact').value.trim(),
         content,
+        context: window.__app?.diagnostics?.() || null,
       })
       if (!result?.ok) {
         hint.textContent = result?.error || '提交失败，请稍后再试'

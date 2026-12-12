@@ -104,7 +104,9 @@
       )
     }
 
-    const labelStep = Math.max(1, Math.ceil(labels.length / 8))
+    // 手机屏幕窄，横轴刻度要少一些，否则日期会挤成一团；桌面端（>=700px）保持原密度
+    const maxTicks = width < 480 ? 4 : width < 700 ? 6 : 8
+    const labelStep = Math.max(1, Math.ceil(labels.length / maxTicks))
     const xLabels = labels
       .map((label, index) => {
         if (index % labelStep !== 0 && index !== labels.length - 1) return ''
@@ -207,7 +209,7 @@
             .join('')}</tr>`,
       )
       .join('')
-    container.innerHTML = `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`
+    container.innerHTML = `<div class="table-wrap" style="--cols:${columns.length}"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`
   }
 
   // ---------- 概览 ----------
@@ -583,6 +585,16 @@
     )
   }
 
+  // ---------- 移动端抽屉导航 ----------
+  function setNavOpen(open) {
+    const sidebar = $('#sidebar')
+    if (!sidebar) return
+    const next = Boolean(open)
+    sidebar.classList.toggle('open', next)
+    document.body.classList.toggle('nav-open', next)
+    $('#nav-toggle')?.setAttribute('aria-expanded', next ? 'true' : 'false')
+  }
+
   // ---------- 路由 ----------
   const PAGES = {
     overview: { title: '实时概览', load: loadOverview },
@@ -601,6 +613,7 @@
 
   async function showPage(page) {
     state.page = page
+    setNavOpen(false)
     $$('#nav button').forEach((button) => button.classList.toggle('active', button.dataset.page === page))
     $$('.page').forEach((section) => {
       section.hidden = section.id !== `page-${page}`
@@ -626,6 +639,7 @@
 
   // ---------- 登录 ----------
   function showLogin() {
+    setNavOpen(false)
     $('#login-view').hidden = false
     $('#app-view').hidden = true
     window.scrollTo(0, 0)
@@ -673,6 +687,13 @@
     })
 
     $('#btn-logout').addEventListener('click', () => logout())
+    $('#nav-toggle')?.addEventListener('click', () => {
+      setNavOpen(!$('#sidebar').classList.contains('open'))
+    })
+    $('#nav-mask')?.addEventListener('click', () => setNavOpen(false))
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') setNavOpen(false)
+    })
     $$('#nav button').forEach((button) => {
       button.addEventListener('click', () => showPage(button.dataset.page))
     })
@@ -746,6 +767,8 @@
 
     let resizeTimer = 0
     window.addEventListener('resize', () => {
+      // 转回宽屏时把抽屉和滚动锁清掉，避免桌面布局被残留状态影响
+      if (window.innerWidth > 760) setNavOpen(false)
       clearTimeout(resizeTimer)
       resizeTimer = setTimeout(() => {
         PAGES[state.page]?.load().catch(() => {})

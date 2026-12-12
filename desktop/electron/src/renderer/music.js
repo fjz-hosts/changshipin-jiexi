@@ -701,7 +701,7 @@
       return
     }
     if (!result?.ok) {
-      toast(result?.error || '删除失败', 'error')
+      toast(`${result?.error || '删除失败'}（记录已保留，可关掉占用该文件的程序后重试，或在文件夹里手动删除）`, 'error', 8000)
       return
     }
     state.downloads = state.downloads.filter((entry) => entry.id !== item.id)
@@ -987,6 +987,37 @@
       if (event.target.closest('[data-action="select"]')) selectPlatform(card.dataset.platform)
     })
     $('#music-search-btn')?.addEventListener('click', doSearch)
+    // 歌单导入：输入框里是歌单链接就直接整单导入，否则提示先粘贴
+    $('#music-playlist-import')?.addEventListener('click', async () => {
+      const raw = String($('#music-search-input')?.value || '').trim() || String((await window.desktop.readClipboard().catch(() => '')) || '').trim()
+      const match = raw.match(/https?:\/\/[^\s"'<>]+/i)
+      const url = match ? match[0] : raw
+      if (!/y\.qq\.com|music\.163\.com/i.test(url)) {
+        toast('把网易云或 QQ 音乐的歌单链接粘贴到输入框，再点「导入歌单」', 'warn', 5200)
+        $('#music-search-input')?.focus()
+        return
+      }
+      const button = $('#music-playlist-import')
+      if (button) button.disabled = true
+      try {
+        const result = await window.desktop.musicPlaylistImport(url)
+        if (!result?.ok) {
+          toast(`导入失败：${result?.error || '未知原因'}`, 'error', 5200)
+          return
+        }
+        const playlist = result.playlist || {}
+        state.results = Array.isArray(playlist.songs) ? playlist.songs : []
+        state.playlist = state.results
+        state.keyword = playlist.title || ''
+        switchTab('results')
+        updateBadge?.()
+        const head = $('#music-list-head')
+        if (head) head.innerHTML = `<span>${escapeHtml(playlist.title || '歌单')} <em>${state.results.length} 首</em></span>`
+        toast(`已导入「${playlist.title || '歌单'}」${state.results.length} 首`, 'ok', 3600)
+      } finally {
+        if (button) button.disabled = false
+      }
+    })
     $('#music-search-input')?.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') {
         event.preventDefault()

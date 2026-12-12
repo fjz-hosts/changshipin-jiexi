@@ -2,7 +2,11 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0b0f17" />
     <meta name="robots" content="noindex, nofollow" />
     <title>音视频解析 · 数据后台</title>
     <link rel="icon" type="image/png" href="app-icon.png" />
@@ -23,7 +27,22 @@
     </div>
 
     <div id="app-view" hidden>
-      <aside class="sidebar">
+      <header class="mobile-bar">
+        <button
+          class="nav-toggle"
+          id="nav-toggle"
+          type="button"
+          aria-label="打开导航菜单"
+          aria-controls="sidebar"
+          aria-expanded="false"
+        >
+          <span></span><span></span><span></span>
+        </button>
+        <img class="brand-badge" src="app-icon.png" alt="" />
+        <strong>数据后台</strong>
+      </header>
+
+      <aside class="sidebar" id="sidebar">
         <div class="brand">
           <img class="brand-badge" src="app-icon.png" alt="" />
           <div>
@@ -45,6 +64,7 @@
           <button id="btn-logout">退出登录</button>
         </div>
       </aside>
+      <div class="nav-mask" id="nav-mask"></div>
 
       <main>
         <header class="topbar">

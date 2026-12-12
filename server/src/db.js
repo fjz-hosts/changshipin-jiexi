@@ -152,10 +152,34 @@ CREATE TABLE IF NOT EXISTS feedback_replies (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_feedback_replies ON feedback_replies (feedback_id, created_at);
+
+CREATE TABLE IF NOT EXISTS user_state (
+  user_id uuid PRIMARY KEY,
+  data jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  key text PRIMARY KEY,
+  window_start timestamptz NOT NULL,
+  hits integer NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits (window_start);
+
+-- 老库平滑升级：列不存在时补上
+ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version integer NOT NULL DEFAULT 0;
+ALTER TABLE feedback ADD COLUMN IF NOT EXISTS context jsonb;
+`
+
+// 老版本数据库没有这些列/表时补齐；CREATE TABLE IF NOT EXISTS 不会修改已有表
+const MIGRATIONS = `
+ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version integer NOT NULL DEFAULT 0;
+ALTER TABLE feedback ADD COLUMN IF NOT EXISTS context jsonb;
 `
 
 export async function initSchema() {
   await query(SCHEMA)
+  await query(MIGRATIONS)
   await seedAdmin()
 }
 

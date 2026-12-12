@@ -38,9 +38,24 @@ export function generateCode() {
 }
 
 export function signToken(user) {
-  return jwt.sign({ sub: user.id, role: user.role, email: user.email }, config.jwtSecret || 'dev-secret', {
-    expiresIn: `${config.jwtDays}d`,
-  })
+  return jwt.sign(
+    {
+      sub: user.id,
+      role: user.role,
+      email: user.email,
+      ver: Number(user.token_version) || 0,
+    },
+    config.jwtSecret || 'dev-secret',
+    { expiresIn: `${config.jwtDays}d` },
+  )
+}
+
+// 退出登录 / 改密码后把旧 token 全部作废：库里 token_version +1，校验时比对
+export async function revokeTokens(userId) {
+  const row = await one('UPDATE users SET token_version = COALESCE(token_version, 0) + 1 WHERE id = $1 RETURNING token_version', [
+    userId,
+  ])
+  return Number(row?.token_version) || 0
 }
 
 export function publicUser(row) {
@@ -74,6 +89,10 @@ export async function authRequired(req, res, next) {
   const user = await one('SELECT * FROM users WHERE id = $1', [payload.sub])
   if (!user) return res.status(401).json({ ok: false, error: '账号不存在' })
   if (!user.status) return res.status(403).json({ ok: false, error: '账号已被禁用，请联系管理员' })
+  // token_version 对不上说明用户已经退出登录 / 改过密码，这个 token 作废
+  if (Number(payload.ver || 0) !== Number(user.token_version || 0)) {
+    return res.status(401).json({ ok: false, error: '登录状态已失效，请重新登录' })
+  }
   req.user = user
   next()
 }
@@ -99,24 +118,46 @@ export async function authOptional(req, _res, next) {
   next()
 }
 
-const buckets = new Map()
+const memoryBuckets = new Map()
 
-// 简单的单实例限流：key 维度在窗口内最多 limit 次
-export function rateLimit(key, limit, windowMs) {
+function memoryLimit(key, limit, windowMs) {
   const now = Date.now()
-  const list = (buckets.get(key) || []).filter((time) => now - time < windowMs)
+  const list = (memoryBuckets.get(key) || []).filter((time) => now - time < windowMs)
   if (list.length >= limit) {
-    buckets.set(key, list)
+    memoryBuckets.set(key, list)
     return false
   }
   list.push(now)
-  buckets.set(key, list)
-  if (buckets.size > 5000) {
-    for (const [k, times] of buckets) {
-      if (!times.length || now - times[times.length - 1] > windowMs) buckets.delete(k)
+  memoryBuckets.set(key, list)
+  if (memoryBuckets.size > 5000) {
+    for (const [k, times] of memoryBuckets) {
+      if (!times.length || now - times[times.length - 1] > windowMs) memoryBuckets.delete(k)
     }
   }
   return true
+}
+
+// 固定窗口限流：计数落在 rate_limits 表里，多实例 / 重启后依然有效。
+// 数据库不可用时退回进程内计数，避免整站因为限流表故障而不可用。
+export async function rateLimit(key, limit, windowMs) {
+  const windowStart = new Date(Math.floor(Date.now() / windowMs) * windowMs)
+  try {
+    const row = await one(
+      `INSERT INTO rate_limits (key, window_start, hits) VALUES ($1, $2, 1)
+       ON CONFLICT (key) DO UPDATE SET
+         hits = CASE WHEN rate_limits.window_start = EXCLUDED.window_start THEN rate_limits.hits + 1 ELSE 1 END,
+         window_start = EXCLUDED.window_start
+       RETURNING hits`,
+      [String(key).slice(0, 200), windowStart],
+    )
+    if (Math.random() < 0.02) {
+      await one("DELETE FROM rate_limits WHERE window_start < now() - interval '1 day'")
+    }
+    return Number(row?.hits || 1) <= limit
+  } catch (error) {
+    console.error('[auth] 限流落库失败，改用内存限流：', error?.message || error)
+    return memoryLimit(key, limit, windowMs)
+  }
 }
 
 export function clientMeta(req, body = {}) {

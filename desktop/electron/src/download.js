@@ -169,10 +169,11 @@ async function readText(response) {
 }
 
 class DownloadManager {
-  constructor({ log, dir, onState, proxify }) {
+  constructor({ log, dir, onState, onTask, proxify }) {
     this.log = log
     this.dir = dir
     this.onState = onState || (() => {})
+    this.onTask = typeof onTask === 'function' ? onTask : null
     this.proxify = typeof proxify === 'function' ? proxify : null
     this.jobs = new Map()
     this.counter = 0
@@ -188,19 +189,113 @@ class DownloadManager {
     return job ? { ...job.state } : null
   }
 
+  _taskOf(job) {
+    return {
+      id: job.state.id,
+      title: job.state.title,
+      platform: job.platform || '',
+      lineName: job.lineName || '',
+      url: job.target,
+      referer: job.referer || '',
+      dir: job.dir,
+      baseName: job.baseName,
+      kind: job.state.kind,
+      status: job.state.status,
+      percent: job.state.percent,
+      bytes: job.state.bytes,
+      totalBytes: job.state.totalBytes,
+      error: job.state.error,
+      savedPath: job.state.savedPath,
+      at: Date.now(),
+    }
+  }
+
+  _persist(job, force = false) {
+    if (!this.onTask) return
+    const now = Date.now()
+    if (!force && now - (job.lastTaskAt || 0) < 5000) return
+    job.lastTaskAt = now
+    try {
+      this.onTask(this._taskOf(job))
+    } catch {
+      /* 持久化失败不影响下载 */
+    }
+  }
+
   emit(job, patch = {}) {
     Object.assign(job.state, patch)
     job.state.updatedAt = Date.now()
+    if (job.state.status !== 'running') {
+      this._persist(job, true)
+    }
     if (job.state.status === 'running') {
       const now = Date.now()
       if (now - (job.lastEmit || 0) < STATE_THROTTLE) return
       job.lastEmit = now
+      this._persist(job)
     }
     this.onState({ ...job.state })
     this.log(`[下载] ${job.state.status} ${job.state.percent}% ${job.state.title} ${job.state.error || ''}`)
   }
 
-  start({ url, referer = '', cookie = '', title = '', platform = '', lineName = '', subdir = '', extraHeaders = null, id: forcedId = '', mp4 = false, dash = null }) {
+  // 断点续传用：已经下好的分片放在 .partial/<id> 里，重启后还能接着下
+  _cacheDir(job) {
+    return path.join(job.dir, '.partial', job.id)
+  }
+
+  _segPath(job, index) {
+    return path.join(this._cacheDir(job), `${String(index).padStart(5, '0')}.bin`)
+  }
+
+  _loadCache(job, meta) {
+    if (!meta) return false
+    try {
+      const file = path.join(this._cacheDir(job), 'job.json')
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+      if (saved.target !== job.target) return false
+      if (Number(saved.segments) !== Number(meta.segments)) return false
+      if (Boolean(saved.isFmp4) !== Boolean(meta.isFmp4)) return false
+      // 续传时 Cookie 不会进配置文件，只留在分片目录里
+      if (saved.cookie && !job.headers.cookie) {
+        job.headers.cookie = saved.cookie
+        job.cookie = saved.cookie
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  _saveCacheMeta(job, meta) {
+    try {
+      fs.mkdirSync(this._cacheDir(job), { recursive: true })
+      fs.writeFileSync(
+        path.join(this._cacheDir(job), 'job.json'),
+        JSON.stringify({ ...meta, target: job.target, referer: job.referer, cookie: job.cookie || '', at: Date.now() }),
+        'utf8',
+      )
+    } catch (error) {
+      this.log(`[下载] 写入续传信息失败：${error?.message || error}`)
+    }
+  }
+
+  _clearCache(job) {
+    try {
+      fs.rmSync(this._cacheDir(job), { recursive: true, force: true })
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  _cachedSize(job, index) {
+    try {
+      return fs.statSync(this._segPath(job, index)).size
+    } catch {
+      return 0
+    }
+  }
+
+  start({ url, referer = '', cookie = '', title = '', platform = '', lineName = '', subdir = '', extraHeaders = null, id: forcedId = '', mp4 = false, dash = null, resume = false, targetDir = '', baseName: forcedBaseName = '' }) {
     const dashTarget =
       dash &&
       typeof dash === 'object' &&
@@ -219,11 +314,17 @@ class DownloadManager {
       ...(cookie ? { cookie } : {}),
       ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
     }
-    const folder = subdir ? path.join(this.dir, sanitizeFileName(subdir, '短视频')) : this.dir
-    const baseName = sanitizeFileName(
-      `${platform ? `${platform} ` : ''}${title || '视频'}${lineName ? ` ${lineName}` : ''}`,
-      '视频',
-    )
+    const folder = targetDir
+      ? String(targetDir)
+      : subdir
+        ? path.join(this.dir, sanitizeFileName(subdir, '短视频'))
+        : this.dir
+    const baseName = forcedBaseName
+      ? String(forcedBaseName)
+      : sanitizeFileName(
+          `${platform ? `${platform} ` : ''}${title || '视频'}${lineName ? ` ${lineName}` : ''}`,
+          '视频',
+        )
     const existing = findDownloadedFile(folder, baseName)
     if (existing) {
       this.log(`[下载] 已存在，跳过：${existing}`)
@@ -234,6 +335,7 @@ class DownloadManager {
       controller: new AbortController(),
       cancelled: false,
       lastEmit: 0,
+      lastTaskAt: 0,
       headers,
       target,
       baseName,
@@ -241,6 +343,9 @@ class DownloadManager {
       referer: referer || target,
       cookie,
       mp4: Boolean(mp4),
+      platform,
+      lineName,
+      resume: Boolean(resume),
       dash: dashTarget,
       state: {
         id,
@@ -256,6 +361,7 @@ class DownloadManager {
         dir: folder,
         error: '',
         kind: '',
+        resumable: true,
       },
     }
     this.jobs.set(id, job)
@@ -302,6 +408,22 @@ class DownloadManager {
     }
   }
 
+  // 重启后继续上次没下完的任务：分片缓存还在 .partial/<id> 里
+  resume(task = {}) {
+    if (!task || !task.id || !task.url) return { ok: false, error: '任务信息不完整' }
+    return this.start({
+      id: String(task.id),
+      url: String(task.url),
+      referer: String(task.referer || ''),
+      title: String(task.title || ''),
+      platform: String(task.platform || ''),
+      lineName: String(task.lineName || ''),
+      targetDir: String(task.dir || ''),
+      baseName: String(task.baseName || ''),
+      resume: true,
+    })
+  }
+
   cancel(id) {
     const job = this.jobs.get(id)
     if (!job || job.state.status !== 'running') return false
@@ -336,8 +458,8 @@ class DownloadManager {
 
   // 抖音等平台把整份登录 Cookie 塞进请求头时，CDN 会返回 431（Request Header Fields Too Large）。
   // 直链本身是签名地址，去掉 Cookie / 自定义头再直连一次通常就能下。
-  async _fetchWithFallback(job, url, timeoutMs = 30000, viaProxy = false) {
-    let response = await this._fetch(job, url, timeoutMs, viaProxy)
+  async _fetchWithFallback(job, url, timeoutMs = 30000, viaProxy = false, headers = job.headers) {
+    let response = await this._fetch(job, url, timeoutMs, viaProxy, headers)
     if (response.status !== 431 && response.status !== 400) return response
     try {
       await response.body?.cancel()
@@ -356,19 +478,34 @@ class DownloadManager {
   }
 
   async _downloadFile(job, baseName) {
-    const response = await this._fetchWithFallback(job, job.target, 30000, true)
-    if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`)
-    const total = Number(response.headers.get('content-length')) || 0
-    const contentType = String(response.headers.get('content-type') || '')
-    // 抖音等平台的直链路径里不一定带 .mp4 后缀，但 Content-Type 是 video/mp4；
-    // 短视频下载要求保存成 mp4，这里按 Content-Type 兜底。
-    const ext =
-      /\.mp4([?#]|$)/i.test(job.target) || (job.mp4 && /video\/mp4/i.test(contentType)) ? '.mp4' : '.ts'
+    const ext = /\.mp4([?#]|$)/i.test(job.target) || job.mp4 ? '.mp4' : '.ts'
     const filePath = uniquePath(job.dir, baseName, ext)
     const partPath = `${filePath}.part`
     job.partPath = partPath
-    const stream = fs.createWriteStream(partPath)
-    let bytes = 0
+    // 已经下了一半的 .part 用 Range 续传；服务器不支持（返回 200）就从头覆盖
+    let startBytes = 0
+    try {
+      startBytes = fs.statSync(partPath).size
+    } catch {
+      startBytes = 0
+    }
+    const headers = startBytes ? { ...job.headers, range: `bytes=${startBytes}-` } : job.headers
+    const response = await this._fetchWithFallback(job, job.target, 30000, true, headers)
+    if (response.status === 416 && startBytes) {
+      // 本地已经和远端一样长，说明其实下完了
+      fs.renameSync(partPath, filePath)
+      job.state.savedPath = filePath
+      job.state.percent = 100
+      this.lastSavedPath = filePath
+      this.emit(job)
+      return
+    }
+    if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`)
+    const partial = response.status === 206 && startBytes > 0
+    if (!partial) startBytes = 0
+    const total = (Number(response.headers.get('content-length')) || 0) + startBytes
+    const stream = fs.createWriteStream(partPath, { flags: partial ? 'a' : 'w' })
+    let bytes = startBytes
     const started = Date.now()
     try {
       for await (const chunk of response.body) {
@@ -377,7 +514,7 @@ class DownloadManager {
         await new Promise((resolve, reject) => {
           stream.write(chunk, (error) => (error ? reject(error) : resolve()))
         })
-        const speed = bytes / Math.max(0.3, (Date.now() - started) / 1000)
+        const speed = (bytes - startBytes) / Math.max(0.3, (Date.now() - started) / 1000)
         this.emit(job, {
           percent: total ? Math.min(99, Math.round((bytes / total) * 100)) : 0,
           bytes,
@@ -445,9 +582,8 @@ class DownloadManager {
     this.emit(job)
   }
 
-  // 短视频要求「下载成 mp4」：HLS 的 TS 分片先收集到内存，再用 mux.js 转成 fMP4。
-  // 只在 job.mp4 时走这里；长视频仍然按原来的流式写法直接落盘。
-  async _downloadHlsMp4(job, baseName) {
+  // 解析主播放列表，拿到可直接下载的分片列表
+  async _openPlaylist(job) {
     const topResponse = await this._fetch(job, job.target, 150000)
     if (!topResponse.ok) throw new Error(`播放列表请求失败：HTTP ${topResponse.status}`)
     let playlist = parsePlaylist(await readText(topResponse), job.target)
@@ -463,19 +599,25 @@ class DownloadManager {
     }
     if (!playlist.segments.length) throw new Error('播放列表里没有分片')
     const isFmp4 = Boolean(playlist.map) || /\.m4s([?#]|$)/i.test(playlist.segments[0])
+    return { playlist, isFmp4 }
+  }
+
+  // 分片逐个落到 .partial/<任务 id>/，已经存在的直接跳过：
+  // 断网、程序退出、手动取消之后重新下载，都能从断点继续。
+  async _cacheSegments(job, playlist, isFmp4) {
     const total = playlist.segments.length
-    const chunks = []
+    const meta = { segments: total, isFmp4 }
+    if (!this._loadCache(job, meta)) this._clearCache(job)
+    this._saveCacheMeta(job, meta)
+    fs.mkdirSync(this._cacheDir(job), { recursive: true })
     let bytes = 0
     const started = Date.now()
-
-    if (playlist.map) {
+    const mapPath = path.join(this._cacheDir(job), 'map.bin')
+    if (playlist.map && !fs.existsSync(mapPath)) {
       const mapResponse = await this._fetch(job, playlist.map, 30000, true)
-      if (mapResponse.ok) {
-        const buffer = Buffer.from(await mapResponse.arrayBuffer())
-        bytes += buffer.length
-        chunks.push(buffer)
-      }
+      if (mapResponse.ok) fs.writeFileSync(mapPath, Buffer.from(await mapResponse.arrayBuffer()))
     }
+    if (fs.existsSync(mapPath)) bytes += fs.statSync(mapPath).size
     let keyBuffer = null
     if (playlist.key) {
       const keyResponse = await this._fetch(job, playlist.key.uri, 30000, true)
@@ -483,18 +625,29 @@ class DownloadManager {
       keyBuffer = Buffer.from(await keyResponse.arrayBuffer())
       if (keyBuffer.length !== 16) throw new Error('解密密钥长度异常')
     }
+    let resumed = 0
     for (let index = 0; index < total; index += 1) {
-      if (job.cancelled) break
-      const response = await this._fetchWithFallback(job, playlist.segments[index], 30000, true)
-      if (!response.ok) throw new Error(`分片 ${index + 1} 下载失败：HTTP ${response.status}`)
-      let buffer = Buffer.from(await response.arrayBuffer())
-      if (keyBuffer) {
-        const iv = ivFromHex(playlist.key?.iv) || sequenceIv(playlist.mediaSequence + index)
-        const decipher = crypto.createDecipheriv('aes-128-cbc', keyBuffer, iv)
-        buffer = Buffer.concat([decipher.update(buffer), decipher.final()])
+      if (job.cancelled) return { total, bytes, isFmp4, cancelled: true }
+      const segmentPath = this._segPath(job, index)
+      const cached = this._cachedSize(job, index)
+      if (cached > 0) {
+        bytes += cached
+        resumed += 1
+      } else {
+        const response = await this._fetchWithFallback(job, playlist.segments[index], 30000, true)
+        if (response.status === 403 || response.status === 410) {
+          throw new Error('下载链接已过期：请重新解析视频后再下载（已下完的分片会保留）')
+        }
+        if (!response.ok) throw new Error(`分片 ${index + 1} 下载失败：HTTP ${response.status}`)
+        let buffer = Buffer.from(await response.arrayBuffer())
+        if (keyBuffer) {
+          const iv = ivFromHex(playlist.key?.iv) || sequenceIv(playlist.mediaSequence + index)
+          const decipher = crypto.createDecipheriv('aes-128-cbc', keyBuffer, iv)
+          buffer = Buffer.concat([decipher.update(buffer), decipher.final()])
+        }
+        fs.writeFileSync(segmentPath, buffer)
+        bytes += buffer.length
       }
-      bytes += buffer.length
-      chunks.push(buffer)
       const speed = bytes / Math.max(0.3, (Date.now() - started) / 1000)
       this.emit(job, {
         percent: Math.min(99, Math.round(((index + 1) / total) * 100)),
@@ -505,17 +658,33 @@ class DownloadManager {
         kind: isFmp4 ? 'HLS/fMP4' : 'HLS/TS',
       })
     }
-    if (job.cancelled) return
+    if (resumed) this.log(`[下载] 断点续传：跳过已下好的 ${resumed}/${total} 个分片`)
+    return { total, bytes, isFmp4, cancelled: false }
+  }
 
-    let output = isFmp4 ? Buffer.concat(chunks) : transmuxToMp4(Buffer.concat(chunks))
+  async _downloadHlsMp4(job, baseName) {
+    const { playlist, isFmp4 } = await this._openPlaylist(job)
+    const result = await this._cacheSegments(job, playlist, isFmp4)
+    if (result.cancelled || job.cancelled) return
+
+    const chunks = []
+    const mapPath = path.join(this._cacheDir(job), 'map.bin')
+    if (fs.existsSync(mapPath)) chunks.push(fs.readFileSync(mapPath))
+    for (let index = 0; index < result.total; index += 1) {
+      const segmentPath = this._segPath(job, index)
+      if (fs.existsSync(segmentPath)) chunks.push(fs.readFileSync(segmentPath))
+    }
+    const joined = Buffer.concat(chunks)
+    const output = isFmp4 ? joined : transmuxToMp4(joined)
     if (!output) {
       // 转封装失败时退回 .ts，至少文件能播
       const fallback = uniquePath(job.dir, baseName, '.ts')
-      fs.writeFileSync(fallback, Buffer.concat(chunks))
+      fs.writeFileSync(fallback, joined)
       job.state.savedPath = fallback
       job.state.percent = 100
       job.state.kind = 'HLS/TS'
       this.lastSavedPath = fallback
+      this._clearCache(job)
       this.emit(job)
       return
     }
@@ -528,75 +697,31 @@ class DownloadManager {
     job.state.percent = 100
     job.state.kind = 'mp4'
     this.lastSavedPath = filePath
+    this._clearCache(job)
     this.emit(job)
   }
 
   async _downloadHls(job, baseName) {
-        const topResponse = await this._fetch(job, job.target, 150000)
-    if (!topResponse.ok) throw new Error(`播放列表请求失败：HTTP ${topResponse.status}`)
-    let playlist = parsePlaylist(await readText(topResponse), job.target)
-    if (playlist.isMaster) {
-      const best = [...playlist.variants].sort((left, right) => right.bandwidth - left.bandwidth)[0]
-      if (!best?.uri) throw new Error('播放列表里没有可用的清晰度')
-      const response = await this._fetch(job, best.uri, 150000)
-      if (!response.ok) throw new Error(`清晰度播放列表请求失败：HTTP ${response.status}`)
-      playlist = parsePlaylist(await readText(response), best.uri)
-    }
-    if (playlist.encryptedUnsupported) {
-      throw new Error(`该视频使用 ${playlist.encryptedUnsupported} 加密（DRM），暂不支持下载`)
-    }
-    if (!playlist.segments.length) throw new Error('播放列表里没有分片')
-    const isFmp4 = Boolean(playlist.map) || /\.m4s([?#]|$)/i.test(playlist.segments[0])
+    const { playlist, isFmp4 } = await this._openPlaylist(job)
+    const result = await this._cacheSegments(job, playlist, isFmp4)
+    if (result.cancelled || job.cancelled) return
+
     const ext = isFmp4 ? '.mp4' : '.ts'
     const filePath = uniquePath(job.dir, baseName, ext)
     const partPath = `${filePath}.part`
     job.partPath = partPath
     const stream = fs.createWriteStream(partPath)
-    const total = playlist.segments.length
-    let bytes = 0
-    const started = Date.now()
     const write = (buffer) =>
       new Promise((resolve, reject) => {
         stream.write(buffer, (error) => (error ? reject(error) : resolve()))
       })
     try {
-      if (playlist.map) {
-        const mapResponse = await this._fetch(job, playlist.map, 30000, true)
-        if (mapResponse.ok) {
-          const buffer = Buffer.from(await mapResponse.arrayBuffer())
-          bytes += buffer.length
-          await write(buffer)
-        }
-      }
-      let keyBuffer = null
-      if (playlist.key) {
-        const keyResponse = await this._fetch(job, playlist.key.uri, 30000, true)
-        if (!keyResponse.ok) throw new Error('解密密钥获取失败')
-        keyBuffer = Buffer.from(await keyResponse.arrayBuffer())
-        if (keyBuffer.length !== 16) throw new Error('解密密钥长度异常')
-      }
-      for (let index = 0; index < total; index += 1) {
+      const mapPath = path.join(this._cacheDir(job), 'map.bin')
+      if (fs.existsSync(mapPath)) await write(fs.readFileSync(mapPath))
+      for (let index = 0; index < result.total; index += 1) {
         if (job.cancelled) break
-        const segmentUrl = playlist.segments[index]
-        const response = await this._fetchWithFallback(job, segmentUrl, 30000, true)
-        if (!response.ok) throw new Error(`分片 ${index + 1} 下载失败：HTTP ${response.status}`)
-        let buffer = Buffer.from(await response.arrayBuffer())
-        if (keyBuffer) {
-          const iv = ivFromHex(playlist.key?.iv) || sequenceIv(playlist.mediaSequence + index)
-          const decipher = crypto.createDecipheriv('aes-128-cbc', keyBuffer, iv)
-          buffer = Buffer.concat([decipher.update(buffer), decipher.final()])
-        }
-        bytes += buffer.length
-        await write(buffer)
-        const speed = bytes / Math.max(0.3, (Date.now() - started) / 1000)
-        this.emit(job, {
-          percent: Math.min(99, Math.round(((index + 1) / total) * 100)),
-          bytes,
-          segments: index + 1,
-          totalSegments: total,
-          speed,
-          kind: isFmp4 ? 'HLS/fMP4' : 'HLS/TS',
-        })
+        const segmentPath = this._segPath(job, index)
+        if (fs.existsSync(segmentPath)) await write(fs.readFileSync(segmentPath))
       }
     } finally {
       await new Promise((resolve) => stream.end(resolve))
@@ -609,6 +734,7 @@ class DownloadManager {
     job.state.savedPath = filePath
     job.state.percent = 100
     this.lastSavedPath = filePath
+    this._clearCache(job)
     this.emit(job)
   }
 }

@@ -17,6 +17,10 @@ const {
   clipboard,
   nativeImage,
   net,
+  Notification,
+  powerSaveBlocker,
+  globalShortcut,
+  protocol,
   screen,
   session,
   shell,
@@ -24,12 +28,15 @@ const {
 } = require('electron')
 const fs = require('node:fs')
 const path = require('node:path')
+const { pathToFileURL } = require('node:url')
 
 const { Store } = require('./store')
 const { StreamProxy } = require('./proxy')
 const { CastManager } = require('./cast')
 const { UpdateManager } = require('./updater')
 const { AccountManager } = require('./account')
+const { SyncManager } = require('./sync')
+const { listLibrary, findSubtitle, readSubtitleText, deleteMediaFile, isPathInside } = require('./library')
 const { apiBase } = require('./api-config')
 const {
   DEFAULT_LINES,
@@ -55,6 +62,8 @@ const {
   isQishuiLink,
   qishuiTrackId,
   MusicDownloadManager,
+  importPlaylist,
+  parsePlaylistUrl,
 } = require('./music')
 
 const APP_ID = 'com.fjzhosts.changshipin'
@@ -73,11 +82,27 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 // 统一成普通 Edge UA：不少视频站会直接拦截带 Electron 标识的 UA
 app.userAgentFallback = UA
 
+// 便携模式：安装目录里放一个 portable.json（或设置 CHANGSPIN_PORTABLE=1），
+// 配置 / 日志 / 下载记录全部写在程序旁边的 data 目录，整个文件夹拷到 U 盘就能带走。
+function portableDir() {
+  if (process.env.CHANGSPIN_PORTABLE !== '1' && process.env.CHANGSPIN_PORTABLE !== 'true') {
+    try {
+      const exeDir = path.dirname(app.getPath('exe'))
+      if (!fs.existsSync(path.join(exeDir, 'portable.json'))) return ''
+    } catch {
+      return ''
+    }
+  }
+  const exeDir = path.dirname(app.getPath('exe'))
+  return path.join(exeDir, 'data')
+}
+
+const PORTABLE_DIR = portableDir()
 const userDataDir =
-  process.env.CHANGSPIN_USERDATA || path.join(app.getPath('appData'), APP_NAME)
-// 改名后沿用旧版本的配置 / 历史 / 登录态，避免升级后设置全丢
+  process.env.CHANGSPIN_USERDATA || PORTABLE_DIR || path.join(app.getPath('appData'), APP_NAME)
+// 改名后沿用旧版本的配置 / 历史 / 登录态，避免升级后设置全丢（便携模式不做迁移）
 try {
-  if (!process.env.CHANGSPIN_USERDATA && !fs.existsSync(path.join(userDataDir, 'config.json'))) {
+  if (!PORTABLE_DIR && !process.env.CHANGSPIN_USERDATA && !fs.existsSync(path.join(userDataDir, 'config.json'))) {
     for (const name of OLD_APP_NAMES) {
       const oldDir = path.join(app.getPath('appData'), name)
       if (oldDir === userDataDir || !fs.existsSync(oldDir)) continue
@@ -97,7 +122,19 @@ function prepareLog() {
   try {
     fs.mkdirSync(LOG_DIR, { recursive: true })
     const stat = fs.statSync(LOG_FILE, { throwIfNoEntry: false })
-    if (stat && stat.size > 5 * 1024 * 1024) fs.truncateSync(LOG_FILE, 0)
+    if (stat && stat.size > 5 * 1024 * 1024) {
+      // 轮转一份 desktop.log.1，再继续写新日志；比直接清空更容易追历史问题
+      try {
+        fs.rmSync(`${LOG_FILE}.1`, { force: true })
+      } catch {
+        /* 忽略 */
+      }
+      try {
+        fs.renameSync(LOG_FILE, `${LOG_FILE}.1`)
+      } catch {
+        fs.truncateSync(LOG_FILE, 0)
+      }
+    }
   } catch {
     /* 日志不可用不影响启动 */
   }
@@ -145,6 +182,14 @@ let lastStream = null
 let quitting = false
 let trayNoticeShown = false
 let isSmoke = IS_SMOKE
+let sync = null
+// 播放时阻止系统休眠；暂停 / 停止 / 退出时释放
+let awakeBlockerId = null
+let mediaKeysRegistered = false
+// 手机遥控：渲染进程每 2 秒推一份播放状态，投屏页轮询读取
+let remoteState = { title: '', playing: false, position: 0, duration: 0, canPrev: false, canNext: false, at: 0 }
+let renderCrashAt = 0
+let renderCrashCount = 0
 // 网页里的 video 进入 HTML 全屏时，Esc 应该先退出视频全屏，而不是退出软件影院模式
 let htmlFullScreen = false
 
@@ -168,8 +213,107 @@ function safeOpenExternal(rawUrl) {
   return false
 }
 
+// 播放中阻止系统休眠：长视频 / 投屏时电脑不会自己锁屏
+function setPlaybackActive(active) {
+  if (active) {
+    if (awakeBlockerId === null) {
+      try {
+        awakeBlockerId = powerSaveBlocker.start('prevent-display-sleep')
+      } catch (error) {
+        log(`[播放] 防休眠启动失败：${error?.message || error}`)
+      }
+    }
+    registerMediaKeys()
+  } else {
+    if (awakeBlockerId !== null) {
+      try {
+        powerSaveBlocker.stop(awakeBlockerId)
+      } catch {
+        /* 忽略 */
+      }
+      awakeBlockerId = null
+    }
+    unregisterMediaKeys()
+  }
+}
+
+// 系统媒体键：只在播放时注册，避免程序在后台时抢走其他播放器的按键
+function registerMediaKeys() {
+  if (mediaKeysRegistered) return
+  const bindings = {
+    MediaPlayPause: 'toggle',
+    MediaNextTrack: 'next',
+    MediaPreviousTrack: 'prev',
+    MediaStop: 'stop',
+  }
+  for (const [accelerator, command] of Object.entries(bindings)) {
+    try {
+      globalShortcut.register(accelerator, () => sendCommand('player:media', { command }))
+    } catch {
+      /* 被其他程序占用时忽略 */
+    }
+  }
+  mediaKeysRegistered = true
+}
+
+function unregisterMediaKeys() {
+  if (!mediaKeysRegistered) return
+  for (const accelerator of ['MediaPlayPause', 'MediaNextTrack', 'MediaPreviousTrack', 'MediaStop']) {
+    try {
+      globalShortcut.unregister(accelerator)
+    } catch {
+      /* 忽略 */
+    }
+  }
+  mediaKeysRegistered = false
+}
+
+// 手机遥控 / 投屏页读取的当前状态：带一条「相对路径」的流地址，电视换集会跟着换源
+function remoteSnapshot() {
+  let stream = ''
+  let isHls = false
+  try {
+    if (lastStream?.url && proxy) {
+      const full = new URL(proxy.resourceUrl(lastStream.url, lastStream.referer || '', lastStream.cookie || ''))
+      stream = `${full.pathname}${full.search}`
+      isHls = /\.m3u8([?#]|$)/i.test(lastStream.url)
+    }
+  } catch {
+    /* 没有正在播放的流 */
+  }
+  return { ...remoteState, stream, isHls }
+}
+
+function notifyUser({ title, body, url = '' } = {}) {
+  const safeTitle = String(title || APP_NAME).slice(0, 80)
+  const safeBody = String(body || '').slice(0, 240)
+  try {
+    if (Notification.isSupported()) {
+      const notice = new Notification({ title: safeTitle, body: safeBody, icon: iconPath() })
+      notice.on('click', () => {
+        showMainWindow()
+        if (url) sendCommand('follows:open', { url })
+      })
+      notice.show()
+      return true
+    }
+  } catch (error) {
+    log(`[通知] 系统通知失败：${error?.message || error}`)
+  }
+  try {
+    tray?.displayBalloon({ title: safeTitle, content: safeBody })
+    return true
+  } catch {
+    return false
+  }
+}
+
 function publicLine(line) {
   return { id: line.id, name: line.name, kind: line.kind, url: line.url, note: line.note || '' }
+}
+
+function isPathInsideAnyRoot(file, roots) {
+  return (Array.isArray(roots) ? roots : []).some((root) => isPathInside(file, root))
 }
 
 // ---------------------------------------------------------------------------
@@ -504,6 +648,34 @@ function createMainWindow() {
 
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
     log(`渲染进程退出：${JSON.stringify(details)}`)
+    // 崩溃后自动恢复一次（5 分钟内最多 3 次），否则用户只能看到白屏
+    const now = Date.now()
+    const reason = String(details?.reason || '')
+    if (reason === 'clean-exit') return
+    try {
+      account?.track('error', { errorCode: `render-crash:${reason}`.slice(0, 80), platform: 'desktop' })
+    } catch {
+      /* 埋点失败忽略 */
+    }
+    if (now - renderCrashAt > 5 * 60 * 1000) renderCrashCount = 0
+    if (renderCrashCount >= 3) {
+      log('[崩溃] 5 分钟内连续崩溃 3 次，停止自动重载')
+      return
+    }
+    renderCrashAt = now
+    renderCrashCount += 1
+    setTimeout(() => {
+      try {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.reload()
+      } catch (error) {
+        log(`[崩溃] 自动恢复失败：${error?.message || error}`)
+      }
+    }, 600)
+  })
+
+  // 子进程（GPU / utility）异常也给一条日志，方便定位黑屏类问题
+  app.on('child-process-gone', (_event, details) => {
+    log(`[子进程] ${details?.type || 'unknown'} 退出：${details?.reason || ''}`)
   })
 
   mainWindow.webContents.on('did-fail-load', (_event, code, description, url) => {
@@ -1301,12 +1473,24 @@ function registerIpc() {
   }))
 
   // 账号 / 反馈 / 使用统计（服务端在 server/，客户端只通过 HTTPS 调接口）
+  const afterAuth = async (promise) => {
+    const result = await promise
+    if (result?.ok) {
+      // 登录成功后立刻拉一次云端记录，把另一台设备的进度 / 收藏合并进来
+      sync?.start()
+    }
+    return result
+  }
   ipcMain.handle('account:state', () => (account ? account.getState() : { configured: false, hasSession: false }))
   ipcMain.handle('account:bootstrap', () => accountCall((manager) => manager.bootstrap()))
   ipcMain.handle('account:refresh', () => accountCall((manager) => manager.refresh()))
-  ipcMain.handle('account:login', (_event, payload = {}) => accountCall((manager) => manager.login(payload)))
-  ipcMain.handle('account:login-code', (_event, payload = {}) => accountCall((manager) => manager.loginWithCode(payload)))
-  ipcMain.handle('account:register', (_event, payload = {}) => accountCall((manager) => manager.register(payload)))
+  ipcMain.handle('account:login', (_event, payload = {}) => afterAuth(accountCall((manager) => manager.login(payload))))
+  ipcMain.handle('account:login-code', (_event, payload = {}) =>
+    afterAuth(accountCall((manager) => manager.loginWithCode(payload))),
+  )
+  ipcMain.handle('account:register', (_event, payload = {}) =>
+    afterAuth(accountCall((manager) => manager.register(payload))),
+  )
   ipcMain.handle('account:send-code', (_event, payload = {}) =>
     accountCall((manager) => manager.sendCode(String(payload.purpose || 'login'), String(payload.email || ''))),
   )
@@ -1352,14 +1536,175 @@ function registerIpc() {
 
   ipcMain.handle('history:add', (_event, entry = {}) => {
     const platform = detectPlatformByUrl(entry.url)
-    return store.addHistory({ ...entry, platform: platform?.key || entry.platform || '' })
+    const history = store.addHistory({ ...entry, platform: platform?.key || entry.platform || '' })
+    sync?.scheduleSoon()
+    return history
   })
 
   ipcMain.handle('history:clear', () => store.clearHistory())
 
-  ipcMain.handle('history:update', (_event, entry = {}) => store.updateHistory(entry))
+  ipcMain.handle('history:update', (_event, entry = {}) => {
+    const history = store.updateHistory(entry)
+    if (Number(entry.progress) || Number(entry.duration)) sync?.scheduleSoon()
+    return history
+  })
 
   ipcMain.handle('history:remove', (_event, url) => store.removeHistory(url))
+
+  // -------------------------------------------------------------------------
+  // 播放器偏好 / 防休眠 / 线路记忆
+  // -------------------------------------------------------------------------
+  ipcMain.handle('player:prefs:get', () => store.playerPrefs())
+  ipcMain.handle('player:prefs:save', (_event, patch = {}) => store.savePlayerPrefs(patch))
+  ipcMain.handle('player:playing', (_event, playing) => {
+    setPlaybackActive(Boolean(playing))
+    return { ok: true }
+  })
+  ipcMain.handle('line:remember', (_event, payload = {}) =>
+    store.rememberLine(String(payload.key || ''), String(payload.lineId || '')),
+  )
+
+  // -------------------------------------------------------------------------
+  // 追剧订阅：客户端负责探测（复用 series:resolve），服务端只做同步
+  // -------------------------------------------------------------------------
+  ipcMain.handle('follows:list', () => store.listFollows())
+  ipcMain.handle('follows:add', (_event, entry = {}) => {
+    const result = store.addFollow(entry)
+    if (result.ok) sync?.scheduleSoon()
+    return result
+  })
+  ipcMain.handle('follows:remove', (_event, id) => {
+    const list = store.removeFollow(id)
+    sync?.scheduleSoon()
+    return list
+  })
+  ipcMain.handle('follows:update', (_event, payload = {}) => {
+    const list = store.updateFollow(payload.id, payload.patch || {})
+    sync?.scheduleSoon()
+    return list
+  })
+  ipcMain.handle('follows:notify', (_event, payload = {}) => notifyUser(payload))
+
+  // -------------------------------------------------------------------------
+  // 本地片库
+  // -------------------------------------------------------------------------
+  const libraryRoots = () => {
+    const roots = [...(store.get('library')?.roots || [])]
+    const downloadRoot = downloader?.folder
+    if (downloadRoot && !roots.includes(downloadRoot)) roots.unshift(downloadRoot)
+    return roots
+  }
+  ipcMain.handle('library:list', () => {
+    const result = listLibrary(libraryRoots())
+    // 带上续播进度，片库列表可以直接显示「看到 12:30」
+    const progress = store.get('localProgress') || {}
+    const items = (result.items || []).map((item) => ({ ...item, progress: progress[item.path] || null }))
+    return { ...result, items, roots: libraryRoots() }
+  })
+  ipcMain.handle('library:add-root', async () => {
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: '选择要加入片库的文件夹',
+      properties: ['openDirectory', 'multiSelections'],
+    })
+    if (picked.canceled || !picked.filePaths.length) return { ok: false, canceled: true }
+    const roots = [...new Set([...(store.get('library')?.roots || []), ...picked.filePaths])]
+    store.setLibraryRoots(roots)
+    return { ok: true, roots }
+  })
+  ipcMain.handle('library:remove-root', (_event, root) => {
+    const target = String(root || '')
+    const roots = (store.get('library')?.roots || []).filter((item) => item !== target)
+    store.setLibraryRoots(roots)
+    return { ok: true, roots }
+  })
+  ipcMain.handle('library:subtitle', (_event, file) => {
+    try {
+      const video = String(file || '')
+      if (!isPathInsideAnyRoot(video, libraryRoots())) throw new Error('文件不在片库目录里')
+      const found = findSubtitle(video)
+      if (!found) return { ok: true, found: false, text: '', kind: '' }
+      return { ok: true, found: true, kind: found.kind, text: readSubtitleText(found.path) }
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error).slice(0, 160) }
+    }
+  })
+  ipcMain.handle('library:delete', (_event, file) => {
+    try {
+      const target = String(file || '')
+      const result = deleteMediaFile(target, libraryRoots())
+      if (!result.ok) return { ok: false, error: result.error || '文件没有删掉', file: target }
+      store.removeLocalProgress(target)
+      return { ok: true, missing: Boolean(result.missing), subtitleRemoved: Boolean(result.subtitleRemoved) }
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error).slice(0, 160) }
+    }
+  })
+  ipcMain.handle('library:progress:save', (_event, payload = {}) => {
+    store.saveLocalProgress(payload.file, { t: payload.t, duration: payload.duration })
+    store.markRecentFile(payload.file)
+    return { ok: true }
+  })
+  ipcMain.handle('library:progress:get', (_event, file) => store.get('localProgress')?.[String(file || '')] || null)
+  ipcMain.handle('library:reveal', (_event, file) => {
+    const target = String(file || '')
+    if (target && fs.existsSync(target)) {
+      shell.showItemInFolder(target)
+      return true
+    }
+    return false
+  })
+  ipcMain.handle('library:default-root', () => downloader?.folder || '')
+
+  // -------------------------------------------------------------------------
+  // 配置导出 / 导入、便携模式说明
+  // -------------------------------------------------------------------------
+  ipcMain.handle('config:export', async () => {
+    const stamp = new Date().toISOString().slice(0, 10)
+    const picked = await dialog.showSaveDialog(mainWindow, {
+      title: '导出配置',
+      defaultPath: path.join(app.getPath('documents'), `changshipin-config-${stamp}.json`),
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    })
+    if (picked.canceled || !picked.filePath) return { ok: false, canceled: true }
+    fs.writeFileSync(picked.filePath, JSON.stringify(store.exportData(), null, 2), 'utf8')
+    log(`[配置] 已导出到 ${picked.filePath}`)
+    return { ok: true, path: picked.filePath }
+  })
+  ipcMain.handle('config:import', async () => {
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: '导入配置',
+      properties: ['openFile'],
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    })
+    if (picked.canceled || !picked.filePaths.length) return { ok: false, canceled: true }
+    try {
+      const raw = JSON.parse(fs.readFileSync(picked.filePaths[0], 'utf8'))
+      const result = store.importData(raw)
+      log('[配置] 导入完成')
+      return { ok: true, snapshot: result.snapshot }
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error).slice(0, 160) }
+    }
+  })
+  ipcMain.handle('app:mode', () => ({ portable: Boolean(PORTABLE_DIR), userDataDir, version: app.getVersion() }))
+
+  // -------------------------------------------------------------------------
+  // 跨设备同步 / 手机遥控
+  // -------------------------------------------------------------------------
+  ipcMain.handle('sync:now', () => sync?.syncNow({ silent: false }) || { ok: false, reason: 'offline' })
+  ipcMain.handle('sync:state', () => sync?.state() || { enabled: false })
+  ipcMain.handle('remote:state', (_event, state = {}) => {
+    remoteState = {
+      title: String(state.title || '').slice(0, 120),
+      playing: Boolean(state.playing),
+      position: Math.max(0, Number(state.position) || 0),
+      duration: Math.max(0, Number(state.duration) || 0),
+      canPrev: Boolean(state.canPrev),
+      canNext: Boolean(state.canNext),
+      at: Date.now(),
+    }
+    return { ok: true }
+  })
 
   // 网页解析线路的播放控制 / 进度读取（跨域 iframe 也行）
   ipcMain.handle('player:command', (_event, payload = {}) => {
@@ -1548,6 +1893,17 @@ function registerIpc() {
 
   ipcMain.handle('download:cancel', (_event, id) => downloader?.cancel(String(id || '')) || false)
   ipcMain.handle('download:snapshot', (_event, id) => downloader?.snapshot(String(id || '')) || null)
+  ipcMain.handle('download:tasks', () => store.listDownloadTasks())
+  ipcMain.handle('download:task:remove', (_event, id) => store.removeDownloadTask(String(id || '')))
+  ipcMain.handle('download:task:resume', (_event, id) => {
+    const task = store.listDownloadTasks().find((item) => item.id === String(id || ''))
+    if (!task) return { ok: false, error: '任务不存在' }
+    if (!downloader) return { ok: false, error: '下载器还没准备好' }
+    const result = downloader.resume(task)
+    if (result.ok) log(`[下载] 续传 ${task.title}`)
+    else if (result.exists) store.removeDownloadTask(task.id)
+    return result
+  })
   ipcMain.handle('download:folder', () => {
     const folder = downloader?.folder || ''
     if (!folder) return false
@@ -1990,8 +2346,24 @@ function registerIpc() {
     }
   })
 
-  ipcMain.handle('music:resolve', async (_event, payload = {}) => {
-    const platform = String(payload.platform || '')
+  // 歌单导入：粘贴网易云 / QQ 音乐歌单链接，整单加入播放列表
+  ipcMain.handle('music:playlist:import', async (_event, payload = {}) => {
+    const rawUrl = String(payload.url || '').trim()
+    const parsed = parsePlaylistUrl(rawUrl)
+    if (!parsed) return { ok: false, error: '只支持网易云 / QQ 音乐歌单链接' }
+    const cookie = store.getMusicCookie(parsed.platform)
+    const started = Date.now()
+    try {
+      const playlist = await importPlaylist({ url: rawUrl, cookie })
+      log(`[音乐] 导入歌单「${playlist.title}」：${playlist.songs.length} 首，${Date.now() - started}ms`)
+      return { ok: true, playlist }
+    } catch (error) {
+      log(`[音乐] 导入歌单失败：${error?.stack || error}`)
+      return { ok: false, error: String(error?.message || error).slice(0, 200) }
+    }
+  })
+
+  ipcMain.handle('music:resolve', async (_event, payload = {}) => {    const platform = String(payload.platform || '')
     const song = payload.song && typeof payload.song === 'object' ? payload.song : null
     if (!song) return { ok: false, error: '歌曲信息不完整' }
     const cookie = store.getMusicCookie(platform)
@@ -2206,6 +2578,23 @@ app.on('before-quit', () => {
   } catch (error) {
     log(`[退出] account 清理失败：${error?.message || error}`)
   }
+  try {
+    sync?.dispose()
+  } catch (error) {
+    log(`[退出] sync 清理失败：${error?.message || error}`)
+  }
+  try {
+    setPlaybackActive(false)
+    globalShortcut.unregisterAll()
+  } catch {
+    /* 忽略 */
+  }
+  try {
+    // 防抖写入还没落盘的部分在这里补上，避免丢最后几秒的播放进度
+    store?.flush()
+  } catch (error) {
+    log(`[退出] 保存配置失败：${error?.message || error}`)
+  }
 })
 
 app.on('activate', () => {
@@ -2216,6 +2605,9 @@ app.whenReady().then(async () => {
   store = new Store(userDataDir)
   // 账号模块要早于窗口创建：渲染进程一加载就会查询登录状态
   account = new AccountManager({ userDataDir, apiBase, version: app.getVersion() })
+  sync = new SyncManager({ account, store, log })
+  // 已登录时启动后台同步（5 分钟一轮）；未登录时内部直接返回 offline
+  if (account.token) sync.start()
   // 解析页 / 官网窗口都使用普通浏览器 UA
   try {
     session.fromPartition('persist:parse').setUserAgent(UA)
@@ -2237,7 +2629,11 @@ app.whenReady().then(async () => {
   } catch (error) {
     log(`[解析页] 广告拦截设置失败：${error?.message || error}`)
   }
-  proxy = await new StreamProxy({ onRequest: rememberParseMedia }).start()
+  proxy = await new StreamProxy({
+    onRequest: rememberParseMedia,
+    onRemote: (command) => sendCommand('player:remote', command),
+    getRemoteState: () => remoteSnapshot(),
+  }).start()
   log(`本地取流代理已启动：${proxy.base}`)
 
   caster = new CastManager({
@@ -2250,6 +2646,15 @@ app.whenReady().then(async () => {
     log,
     dir: pickDownloadDir(),
     onState: (state) => sendCommand('download:state', state),
+    // 下载任务落盘：重启后还能看到「已中断」，点一下就能从断点继续
+    onTask: (task) => {
+      try {
+        if (task.status === 'done') store.removeDownloadTask(task.id)
+        else store.saveDownloadTask(task)
+      } catch {
+        /* 忽略 */
+      }
+    },
     // 分片改走本地代理（Chromium 网络栈），能带上防盗链需要的头，和播放走同一条路
     proxify: (url, job) => proxy.resourceUrl(url, job.referer || '', job.cookie || ''),
   })

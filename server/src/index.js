@@ -6,20 +6,44 @@ import { authRouter } from './routes/auth.js'
 import { feedbackRouter } from './routes/feedback.js'
 import { telemetryRouter } from './routes/telemetry.js'
 import { adminRouter } from './routes/admin.js'
+import { syncRouter } from './routes/sync.js'
 
 const app = express()
 
 app.set('trust proxy', 1)
 app.disable('x-powered-by')
-app.use(express.json({ limit: '256kb' }))
+app.use(express.json({ limit: '512kb' }))
 
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff')
   res.setHeader('Referrer-Policy', 'same-origin')
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN')
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+  if (String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains')
+  }
+  // 后台页面只允许同源脚本：没有内联 script / 内联事件，CSP 不会影响功能
+  if (req.path === '/admin' || req.path.startsWith('/admin/')) {
+    res.setHeader(
+      'Content-Security-Policy',
+      [
+        "default-src 'self'",
+        "img-src 'self' data:",
+        "style-src 'self' 'unsafe-inline'",
+        "script-src 'self'",
+        "connect-src 'self'",
+        "font-src 'self' data:",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+        "frame-ancestors 'self'",
+      ].join('; '),
+    )
+  }
   if (req.path.startsWith('/api/')) {
     res.setHeader('Access-Control-Allow-Origin', '*')
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+    res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, DELETE, POST, OPTIONS')
     if (req.method === 'OPTIONS') return res.sendStatus(204)
   }
   next()
@@ -39,6 +63,7 @@ app.use('/api/auth', authRouter)
 app.use('/api/feedback', feedbackRouter)
 app.use('/api/telemetry', telemetryRouter)
 app.use('/api/admin', adminRouter)
+app.use('/api/sync', syncRouter)
 
 // 后台页面会被桌面端的 webview 内嵌，改版后不能让客户端继续用缓存的旧页面：
 // HTML / CSS / JS 一律 no-store，只有图标这类静态资源允许短缓存。
