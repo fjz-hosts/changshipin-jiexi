@@ -3092,10 +3092,14 @@
         break
       }
     }
+    // 线路优先级（固定，不随观看历史漂移）：
+    // 芒果TV 原生解析 → 白得资源站 → 这部剧上次成功的线路 → 默认线路 → 其余第三方线路。
+    // v1.6.0 把「上次成功的线路」提到了最前面，结果某部剧在 789 上成功过一次后，
+    // 之后每集都跳过资源站，1080P + 128kbps 的音轨又退回 64~70kbps（折月亮 就是这种情况）。
     const primary =
-      rememberedLine ||
       platformNative ||
       cmsLine ||
+      rememberedLine ||
       (preferred && preferred.kind !== 'cms' ? preferred : null) ||
       ordered.find((line) => line.kind !== 'cms') ||
       ordered[0]
