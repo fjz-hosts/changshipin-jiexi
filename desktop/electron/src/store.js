@@ -439,6 +439,10 @@ class Store {
       localProgress: {},
       downloadTasks: [],
       library: { roots: [], recent: [] },
+      // 画质补齐用的 ffmpeg 路径（留空时按 环境变量 / 安装包 / PATH / 常见目录 自动找）
+      enhanceFfmpeg: '',
+      // 上次启动时弹过更新日志的版本号（每次升级后第一次进入会弹一次，只弹一次）
+      lastSeenVersion: '',
       syncAt: 0,
     }
   }
@@ -508,6 +512,7 @@ class Store {
         autoFallback: data.autoFallback !== false,
         closeToTray: data.closeToTray === true,
         lastUrl: typeof data.lastUrl === 'string' ? data.lastUrl : '',
+        lastSeenVersion: typeof data.lastSeenVersion === 'string' ? cleanText(data.lastSeenVersion, 20) : '',
         player: normalizePlayerPrefs(data.player),
         lineMemory: normalizeLineMemory(data.lineMemory),
         follows: normalizeFollows(data.follows),
@@ -602,6 +607,8 @@ class Store {
       this.data.lineHealth = normalizeHealth(patch.lineHealth)
     }
     if (typeof patch.lastUrl === 'string') this.data.lastUrl = cleanText(patch.lastUrl, 2000)
+    if (typeof patch.enhanceFfmpeg === 'string') this.data.enhanceFfmpeg = cleanText(patch.enhanceFfmpeg, 500)
+    if (typeof patch.lastSeenVersion === 'string') this.data.lastSeenVersion = cleanText(patch.lastSeenVersion, 20)
     this._write()
     return this.snapshot()
   }

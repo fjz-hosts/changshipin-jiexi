@@ -683,6 +683,101 @@ async function runSmoke({ app, window, proxy, store }) {
     castDevicesCheck,
   )
 
+  // ---- 3.6 清晰度补齐（短视频：360P / 720P → 1080P / 4K）----
+  const enhance = require('./enhance')
+  const { SHORT_PLATFORMS: SHORT_LIST } = require('./shortvideo')
+  const planPortrait = enhance.planEnhance({ width: 720, height: 1280, target: '1080p' })
+  check(
+    '补齐：竖屏 720P 补到 1080P（短边 1080，长边等比）',
+    planPortrait.skip === false && planPortrait.width === 1080 && planPortrait.height === 1920,
+    JSON.stringify(planPortrait),
+  )
+  const plan4k = enhance.planEnhance({ width: 1280, height: 720, target: '4k' })
+  check(
+    '补齐：横屏 720P 补到 4K（3840×2160）',
+    plan4k.skip === false && plan4k.width === 3840 && plan4k.height === 2160,
+    JSON.stringify(plan4k),
+  )
+  const planSkip = enhance.planEnhance({ width: 1080, height: 1920, target: '1080p' })
+  check(
+    '补齐：源片已经是 1080P 就跳过，不重复编码',
+    planSkip.skip === true && /不需要/.test(planSkip.reason || ''),
+    JSON.stringify(planSkip),
+  )
+  check(
+    '补齐：五个短视频平台都登记了补齐能力（B 站原生 4K 默认不补）',
+    SHORT_LIST.length === 5 &&
+      SHORT_LIST.every(
+        (item) =>
+          item.enhance &&
+          item.enhance.note &&
+          (!item.enhance.target || Boolean(enhance.normalizeTarget(item.enhance.target))),
+      ),
+    SHORT_LIST.map((item) => `${item.key}:${item.enhance?.target || 'off'}`).join(','),
+  )
+
+  const enhanceUiCheck = await window.webContents.executeJavaScript(`(async () => {
+    const select = document.querySelector('#short-enhance-target')
+    let status = null
+    try { status = await window.desktop.enhanceStatus() } catch (error) { status = { available: false, error: String((error && error.message) || error) } }
+    return JSON.stringify({
+      select: Boolean(select),
+      options: select ? Array.from(select.options).map((option) => option.value) : [],
+      button: Boolean(document.querySelector('#short-enhance-download')),
+      panel: Boolean(document.querySelector('#short-enhance-list')),
+      hint: Boolean(document.querySelector('#short-enhance-hint')),
+      api: typeof window.desktop.enhanceStart === 'function',
+      ffmpeg: Boolean(status && status.available),
+      path: (status && status.path) || '',
+    })
+  })()`)
+  const enhanceUi = JSON.parse(enhanceUiCheck)
+  check(
+    '补齐：界面有 1080P / 4K 入口与 ffmpeg 状态',
+    enhanceUi.select === true &&
+      enhanceUi.options.join(',') === ',1080p,4k' &&
+      enhanceUi.button === true &&
+      enhanceUi.panel === true &&
+      enhanceUi.hint === true &&
+      enhanceUi.api === true,
+    enhanceUiCheck,
+  )
+
+  // ffmpeg 打包进安装包后落在 resources\ffmpeg\ffmpeg.exe，检测顺序里要能命中
+  const bundledCandidates = enhance
+    .ffmpegCandidates({ resourcesPath: 'C:\\App\\resources', appPath: 'C:\\App\\resources\\app.asar' })
+    .map((item) => item.replace(/\\/g, '/').toLowerCase())
+  check(
+    '补齐：安装包内置的 resources/ffmpeg/ffmpeg.exe 会被自动识别',
+    bundledCandidates.includes('c:/app/resources/ffmpeg/ffmpeg.exe'),
+    bundledCandidates.slice(0, 3).join(' , '),
+  )
+
+  // ---- 3.7 更新日志：升级后第一次进入自动弹一次 ----
+  const whatsNewCheck = await window.webContents.executeJavaScript(`(async () => {
+    const info = await window.desktop.info()
+    const config = await window.desktop.getConfig()
+    const list = Array.isArray(window.APP_CHANGELOG) ? window.APP_CHANGELOG : []
+    return JSON.stringify({
+      modal: Boolean(document.querySelector('#changelog-modal')),
+      api: typeof window.__app?.maybeShowWhatsNew === 'function',
+      seen: typeof config.lastSeenVersion === 'string',
+      latest: list[0]?.version || '',
+      version: info.version || '',
+      items: Array.isArray(list[0]?.items) ? list[0].items.length : 0,
+    })
+  })()`)
+  const whatsNew = JSON.parse(whatsNewCheck)
+  check(
+    '更新日志：首启弹窗入口 + 当前版本有更新条目',
+    whatsNew.modal === true &&
+      whatsNew.api === true &&
+      whatsNew.seen === true &&
+      whatsNew.latest === whatsNew.version &&
+      whatsNew.items >= 3,
+    whatsNewCheck,
+  )
+
   // ---- 3.5 在线解析链路（可选，需要外网）----
   if (process.env.CHANGSPIN_SMOKE_ONLINE === '1') {
     const sample = 'https://www.iqiyi.com/v_b13ju3xx7s.html?lt=2'

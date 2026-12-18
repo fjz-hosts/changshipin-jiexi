@@ -63,6 +63,15 @@ contextBridge.exposeInMainWorld('desktop', {
   shortDownloadRecord: (entry) => ipcRenderer.invoke('short:download:record', entry),
   shortDownloadRemove: (id) => ipcRenderer.invoke('short:download:remove', id),
   shortDownloadClear: (scope) => ipcRenderer.invoke('short:download:clear', scope),
+  // 清晰度补齐（本机 ffmpeg）
+  enhanceStatus: () => ipcRenderer.invoke('enhance:status'),
+  enhancePick: () => ipcRenderer.invoke('enhance:pick'),
+  enhanceProbe: (file) => ipcRenderer.invoke('enhance:probe', file),
+  enhanceStart: (payload) => ipcRenderer.invoke('enhance:start', payload),
+  enhanceCancel: (id) => ipcRenderer.invoke('enhance:cancel', id),
+  enhanceClear: () => ipcRenderer.invoke('enhance:clear'),
+  enhanceReveal: (file) => ipcRenderer.invoke('enhance:reveal', file),
+  onEnhanceState: (callback) => on('enhance:state', callback),
   // 音乐
   musicPlatforms: () => ipcRenderer.invoke('music:platforms'),
   musicSearch: (payload) => ipcRenderer.invoke('music:search', payload),

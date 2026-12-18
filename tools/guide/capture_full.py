@@ -416,6 +416,20 @@ def capture_playing(c, http_port):
          dim=0.2, crop=modal_crop(c, '#modal'))
     click(c, '#modal-close', 0.6)
 
+    # 升级后第一次进入自动弹的「本次更新」（1.7.0 新增），手动打开同一套弹窗来截图
+    js(c, """(() => {
+      const info = (window.__app.getState().info || {});
+      const version = info.version || '';
+      window.__app.openChangelog(version, { banner: '已更新到 v' + version + ' · 这一版改了这些' });
+      return true;
+    })()""", 1.0)
+    snap(c, 'g-whatsnew', 'guide-10-whatsnew',
+         [box(c, '.changelog-fresh', 1, badge='top'),
+          box(c, '.changelog-version h3', 2, badge='right'),
+          box(c, '#changelog-nav', 3, badge='right')],
+         dim=0.16, crop=modal_crop(c, '#changelog-modal'))
+    js(c, "document.querySelector('#changelog-modal').hidden = true; true", 0.6)
+
     # 登录闸门 + 反馈页签（v1.5.0 新增）
     js(c, """(() => {
       document.querySelectorAll('.modal-mask').forEach((m) => { m.hidden = true });
@@ -794,7 +808,55 @@ def short_state(c, http_port):
           box(c, '.short-queue-item.interrupted', 5, badge='right')],
          dim=0.24, crop=queue_crop, width=800)
 
-    # 5) 短视频历史
+    # 5) 画质补齐：结果区的「补齐」下拉 + 下载并补齐
+    #    故意选 720P 一档，演示「720P → 1080P」的补齐（B 站能下 1080P 时直接下原片就行）
+    js(c, """(() => {
+      const s = window.__app.getState();
+      s.shortQualityIndex = 1;
+      window.__app.renderShortResult();
+      return true;
+    })()""", 0.7)
+    js(c, """(() => {
+      const sel = document.querySelector('#short-enhance-target');
+      sel.value = '1080p';
+      sel.dispatchEvent(new Event('change'));
+      return true;
+    })()""", 0.6)
+    js(c, "(() => { const el = document.querySelector('.short-actions'); if (el) el.scrollIntoView({ block: 'center' }); return true })()", 0.8)
+    actions = rect(c, '.short-actions')
+    hint = rect(c, '#short-enhance-hint')
+    enhance_crop = None
+    if actions:
+        top = max(0, actions['y'] - 34)
+        bottom = (hint['y'] + hint['h']) if hint else (actions['y'] + actions['h'])
+        enhance_crop = {'x': 0, 'y': top, 'w': 920, 'h': (bottom + 16) - top}
+    snap(c, 'g-short-enhance', 'guide-12-enhance',
+         [box(c, '.short-actions .enhance-field', 1, badge='top'),
+          box(c, '#short-enhance-download', 2, badge='top'),
+          box(c, '#short-enhance-hint', 3, badge='right')],
+         dim=0.3, crop=enhance_crop, width=1200)
+
+    # 6) 画质补齐面板：ffmpeg 状态 + 任务进度 + 取消 / 定位
+    js(c, """(() => {
+      const s = window.__app.getState();
+      s.enhance = { available: true, version: 'ffmpeg version 2025-09-04-git-2611874a50-full_build', path: 'D:\\\\ffmpeg\\\\ffmpeg.exe' };
+      s.enhanceTasks = [
+        { id: 'e1', status: 'running', percent: 42, title: '铃芽之旅 第1集', target: '1080p', label: '1080P', platform: '哔哩哔哩', sourcePath: 'D:\\\\音视频解析下载\\\\铃芽之旅\\\\第1集.mp4', outputPath: 'D:\\\\音视频解析下载\\\\铃芽之旅\\\\第1集 1080P.mp4' },
+        { id: 'e2', status: 'done', percent: 100, title: '九零：我家孩子是天师 第1集', target: '1080p', label: '1080P', platform: '红果短剧', sourcePath: 'D:\\\\音视频解析下载\\\\九零\\\\第1集.mp4', outputPath: 'D:\\\\音视频解析下载\\\\九零\\\\第1集 1080P.mp4' },
+      ];
+      window.__app.renderEnhanceStatus();
+      window.__app.renderEnhanceTasks();
+      return true;
+    })()""", 0.6)
+    js(c, "(() => { const el = document.querySelector('.short-enhance-panel'); if (el) el.scrollIntoView({ block: 'center' }); return true })()", 0.8)
+    snap(c, 'g-short-enhance-panel', 'guide-12-enhance-panel',
+         [box(c, '#short-enhance-status', 1),
+          box(c, '#short-enhance-pick', 2, badge='top'),
+          box(c, '.short-enhance-panel .short-queue-item.running', 3, badge='right'),
+          box(c, '#short-enhance-clear', 4, badge='top')],
+         dim=0.24, **panel_shot(c, '.short-enhance-panel', width=800))
+
+    # 7) 短视频历史
     js(c, """(() => {
       const list = document.querySelector('#short-history-list');
       const rows = [
@@ -1093,3 +1155,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+

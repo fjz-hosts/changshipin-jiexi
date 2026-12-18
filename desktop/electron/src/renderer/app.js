@@ -10,12 +10,13 @@
   ]
 
   // 与主进程 shortvideo.js 保持一致；图标使用各平台官方 App 图标
+  // enhance.target 是解析出结果后「补齐」下拉的默认值（'' = 默认不补齐，例如 B 站原生就有 4K）
   const SHORT_PLATFORMS = [
-    { key: 'douyin', name: '抖音', short: '抖', color: '#ff2d55', hosts: ['douyin.com', 'iesdouyin.com'], home: 'https://www.douyin.com/', partition: 'persist:short-douyin', hint: 'v.douyin.com/xxx', icon: 'assets/platform-douyin.png' },
-    { key: 'bilibili', name: '哔哩哔哩', short: 'B', color: '#fb7299', hosts: ['bilibili.com', 'b23.tv', 'bili2233.cn'], home: 'https://www.bilibili.com/', partition: 'persist:short-bilibili', hint: 'b23.tv/xxx 或 BV号', icon: 'assets/platform-bilibili.png' },
-    { key: 'acfun', name: 'AcFun', short: 'A', color: '#fd4c5d', hosts: ['acfun.cn', 'aixifan.com'], home: 'https://www.acfun.cn/', partition: 'persist:short-acfun', hint: 'acfun.cn/v/acxxxxx', icon: 'assets/platform-acfun.png' },
-    { key: 'hongguo', name: '红果短剧', short: '果', color: '#ff6a3d', hosts: ['hongguoduanju.com', 'novelquickapp.com'], home: 'https://hongguoduanju.com/', partition: 'persist:short-hongguo', hint: 'hongguoduanju.com/detail?series_id=', icon: 'assets/platform-hongguo.png' },
-    { key: 'kuaishou', name: '快手', short: '快', color: '#ff7700', hosts: ['kuaishou.com', 'kuaishouapp.com', 'gifshow.com'], home: 'https://www.kuaishou.com/', partition: 'persist:short-kuaishou', hint: 'v.kuaishou.com/xxx', icon: 'assets/platform-kuaishou.png' },
+    { key: 'douyin', name: '抖音', short: '抖', color: '#ff2d55', hosts: ['douyin.com', 'iesdouyin.com'], home: 'https://www.douyin.com/', partition: 'persist:short-douyin', hint: 'v.douyin.com/xxx', icon: 'assets/platform-douyin.png', enhance: { native: '1080p', target: '1080p', note: '抖音网页直链多为 720P / 1080P，源片不到 1080P 时可补齐' } },
+    { key: 'bilibili', name: '哔哩哔哩', short: 'B', color: '#fb7299', hosts: ['bilibili.com', 'b23.tv', 'bili2233.cn'], home: 'https://www.bilibili.com/', partition: 'persist:short-bilibili', hint: 'b23.tv/xxx 或 BV号', icon: 'assets/platform-bilibili.png', enhance: { native: '4k', target: '', note: 'B 站原生有 4K / 8K（大会员），程序下到的 1080P 及以下可按需补齐' } },
+    { key: 'acfun', name: 'AcFun', short: 'A', color: '#fd4c5d', hosts: ['acfun.cn', 'aixifan.com'], home: 'https://www.acfun.cn/', partition: 'persist:short-acfun', hint: 'acfun.cn/v/acxxxxx', icon: 'assets/platform-acfun.png', enhance: { native: '1080p', target: '1080p', note: 'AcFun 直链上限多为 1080P，源片 720P 时可补齐' } },
+    { key: 'hongguo', name: '红果短剧', short: '果', color: '#ff6a3d', hosts: ['hongguoduanju.com', 'novelquickapp.com'], home: 'https://hongguoduanju.com/', partition: 'persist:short-hongguo', hint: 'hongguoduanju.com/detail?series_id=', icon: 'assets/platform-hongguo.png', enhance: { native: '360p', target: '1080p', note: '红果网页版只给 360P，是这几个平台里最需要补齐的' } },
+    { key: 'kuaishou', name: '快手', short: '快', color: '#ff7700', hosts: ['kuaishou.com', 'kuaishouapp.com', 'gifshow.com'], home: 'https://www.kuaishou.com/', partition: 'persist:short-kuaishou', hint: 'v.kuaishou.com/xxx', icon: 'assets/platform-kuaishou.png', enhance: { native: '1080p', target: '1080p', note: '快手直链常见 720P / 1080P，源片不到 1080P 时可补齐' } },
   ]
 
   const SEARCH_URLS = {
@@ -136,6 +137,9 @@
     shortWaiters: new Map(),
     shortFinished: new Map(),
     shortHistory: [],
+    // 画质补齐：ffmpeg 状态 + 补齐任务（只存内存，重启后不保留记录）
+    enhance: null,
+    enhanceTasks: [],
     // ---------------- 登录状态提示 ----------------
     authStatus: {},
     loginHinted: new Set(),
@@ -2454,6 +2458,14 @@
     const noteText = result.note || ''
     $('#short-note').textContent = noteText
     $('#short-note').hidden = !noteText
+    // 补齐目标按平台给默认值：红果只有 360P 默认 1080P；B 站原生有 4K，默认不补齐
+    const enhanceSelect = $('#short-enhance-target')
+    if (enhanceSelect) {
+      const info = shortPlatformEnhance(result.platformKey || result.platform)
+      enhanceSelect.value = info?.target || ''
+      enhanceSelect.title = info?.note || ''
+    }
+    updateShortEnhanceHint()
     playShortQuality()
     renderShortSeries()
     renderShortQueue()
@@ -2542,7 +2554,11 @@
 
   function shortQueueStatusText(item) {
     if (item.status === 'running') return `下载中 ${Number(item.percent) || 0}%`
-    if (item.status === 'done') return item.existed ? '已存在，跳过' : '已完成'
+    if (item.status === 'done') {
+      const pending = enhanceLabel(item.enhance)
+      if (pending) return item.existed ? `已存在，待补齐 ${pending}` : `已完成，待补齐 ${pending}`
+      return item.existed ? '已存在，跳过' : '已完成'
+    }
     if (item.status === 'failed') return `失败${item.error ? `：${item.error}` : ''}`
     if (item.status === 'cancelled') return '已取消'
     if (item.status === 'interrupted') return '已中断'
@@ -2582,6 +2598,194 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // 画质补齐（本机 ffmpeg：360P / 720P → 1080P / 4K，原片保留）
+  // ---------------------------------------------------------------------------
+
+  function enhanceLabel(target) {
+    if (target === '4k') return '4K'
+    if (target === '1080p') return '1080P'
+    return ''
+  }
+
+  function shortPlatformEnhance(key) {
+    return SHORT_PLATFORMS.find((platform) => platform.key === key)?.enhance || null
+  }
+
+  // 当前「补齐」下拉选中的目标；空字符串表示不补齐
+  function enhanceTargetFromUi() {
+    const select = $('#short-enhance-target')
+    return select ? String(select.value || '') : ''
+  }
+
+  // 平台说明 + 本次会补到哪一档，直接写在结果区，避免用户以为「补齐」是平台原生画质
+  function updateShortEnhanceHint() {
+    const box = $('#short-enhance-hint')
+    if (!box) return
+    const result = state.shortResult
+    const info = result ? shortPlatformEnhance(result.platformKey || result.platform) : null
+    const target = enhanceTargetFromUi()
+    const label = enhanceLabel(target)
+    let text = ''
+    if (info?.note) text = info.note
+    if (label) text = `${text ? `${text}；` : ''}本次补到 ${label}，原片保留`
+    else if (target === '' && info?.native === '4k') text = `${text ? `${text}；` : ''}原生够清时不用补齐`
+    box.textContent = text
+    box.hidden = !text
+  }
+
+  function renderEnhanceStatus() {
+    const box = $('#short-enhance-status')
+    if (!box) return
+    const info = state.enhance
+    const ready = info?.available === true
+    box.classList.toggle('warn', Boolean(info) && !ready)
+    box.classList.toggle('ok', ready)
+    const pick = $('#short-enhance-pick')
+    if (pick) pick.textContent = ready ? '更换 ffmpeg' : '选择 ffmpeg.exe'
+    if (!info) {
+      box.textContent = '正在检测本机 ffmpeg…'
+      return
+    }
+    if (ready) {
+      // 版本串很长（ffmpeg version 2025-09-04-git-xxx-full_build…），只留版本号 / 日期
+      const raw = String(info.version || '')
+      const version = (raw.match(/\d+(?:\.\d+)+/) || raw.match(/\d{4}-\d{2}-\d{2}/) || [])[0] || ''
+      // 安装包自带的那份放在 resources\ffmpeg 下，标出来用户就不用再到处找
+      const bundled = /[\\/]resources[\\/]ffmpeg[\\/]/i.test(String(info.path || '')) || /essentials_build/i.test(raw)
+      box.textContent = `ffmpeg 已就绪${bundled ? '（安装包自带）' : ''}${version ? ` · ${version}` : ''}`
+      return
+    }
+    box.textContent = info.note || '没有找到自带 ffmpeg：可点下面的按钮指定 ffmpeg.exe（安装包自带一份，正常安装无需手动选）'
+  }
+
+  function enhanceTaskStateText(task) {
+    const label = task.label || enhanceLabel(task.target) || '清晰度'
+    if (task.status === 'running') return `${label} ${Number(task.percent) || 0}%`
+    if (task.status === 'queued') return `等待 ${label}`
+    if (task.status === 'done') return `已生成 ${label}`
+    if (task.status === 'skipped') return `已是 ${label}`
+    if (task.status === 'failed') return `失败：${task.error || '未知原因'}`
+    if (task.status === 'cancelled') return '已取消'
+    return label
+  }
+
+  function renderEnhanceTasks() {
+    const list = $('#short-enhance-list')
+    if (!list) return
+    const tasks = state.enhanceTasks || []
+    const legend = $('#short-enhance-legend')
+    if (legend) {
+      legend.textContent = tasks.length
+        ? `${tasks.filter((task) => task.status === 'done').length}/${tasks.length}`
+        : ''
+    }
+    if (!tasks.length) {
+      list.innerHTML = '<li class="short-queue-empty">还没有补齐任务</li>'
+      return
+    }
+    list.innerHTML = tasks
+      .map((task) => {
+        const busy = task.status === 'running' || task.status === 'queued'
+        const file = task.outputPath || task.sourcePath || ''
+        const tip = task.note || task.error || file
+        return `<li class="short-queue-item ${task.status}" data-id="${escapeHtml(task.id)}" data-file="${escapeHtml(file)}" title="${escapeHtml(tip)}">
+          <span class="q-name">${escapeHtml(task.title || '视频')}</span>
+          <span class="q-state">${escapeHtml(enhanceTaskStateText(task))}</span>
+          ${task.status === 'done' ? '<button class="q-btn" data-eaction="reveal" title="在文件夹中显示">↗</button>' : ''}
+          ${busy ? '<button class="q-btn danger" data-eaction="cancel" title="取消补齐">×</button>' : ''}
+        </li>`
+      })
+      .join('')
+  }
+
+  function applyEnhanceState(update) {
+    if (!update?.id) return false
+    const tasks = state.enhanceTasks
+    const index = tasks.findIndex((task) => task.id === update.id)
+    const previous = index >= 0 ? tasks[index] : null
+    if (index >= 0) tasks[index] = { ...tasks[index], ...update }
+    else tasks.unshift(update)
+    renderEnhanceTasks()
+    if (update.status === 'done' && previous?.status !== 'done') {
+      toast(`已补齐 ${update.label || ''}：${update.title || ''}`, 'ok', 5200)
+    }
+    if (update.status === 'failed' && previous?.status !== 'failed') {
+      toast(`补齐失败：${update.error || '未知原因'}`, 'error', 7000)
+    }
+    return true
+  }
+
+  async function refreshEnhanceStatus() {
+    let info = null
+    try {
+      info = await window.desktop.enhanceStatus()
+    } catch {
+      info = null
+    }
+    if (!info) return
+    state.enhance = info
+    const remote = Array.isArray(info.tasks) ? info.tasks : []
+    const merged = [...remote]
+    // 主进程只保留最近的任务；本地已经显示的旧记录继续留着，避免列表突然变短
+    for (const local of state.enhanceTasks) {
+      if (!merged.some((task) => task.id === local.id)) merged.push(local)
+    }
+    state.enhanceTasks = merged
+    renderEnhanceStatus()
+    renderEnhanceTasks()
+  }
+
+  async function pickFfmpeg() {
+    let result = null
+    try {
+      result = await window.desktop.enhancePick()
+    } catch (error) {
+      result = { ok: false, error: String(error?.message || error) }
+    }
+    if (result?.cancelled) return
+    await refreshEnhanceStatus()
+    if (result?.ok) toast('ffmpeg 已就绪，可以开始补齐清晰度了', 'ok', 4600)
+    else if (result?.error) toast(result.error, 'error', 7000)
+  }
+
+  async function startEnhanceForFile(file, target, title = '') {
+    const path = String(file || '')
+    const key = enhanceLabel(target)
+    if (!path) {
+      toast('这条任务还没有保存成文件', 'warn')
+      return null
+    }
+    if (!key) {
+      toast('先在「补齐」里选 1080P 或 4K', 'warn')
+      return null
+    }
+    if (!state.enhance) await refreshEnhanceStatus()
+    if (!state.enhance?.available) {
+      toast('本机还没有 ffmpeg：先在右侧「画质补齐」里点「选择 ffmpeg.exe」', 'warn', 7000)
+      return null
+    }
+    let result = null
+    try {
+      result = await window.desktop.enhanceStart({
+        path,
+        target: key,
+        title,
+        platform: state.shortResult?.platformName || '',
+      })
+    } catch (error) {
+      result = { ok: false, error: String(error?.message || error) }
+    }
+    if (!result?.ok) {
+      toast(`没开始补齐：${result?.error || '未知原因'}`, 'error', 6500)
+      return null
+    }
+    if (result.skipped) toast(result.note || `源片已经是 ${key}，不用补齐`, 'ok', 6000)
+    else toast(`已开始补齐到 ${key}${title ? `：${title}` : ''}`, 'ok', 4200)
+    await refreshEnhanceStatus()
+    return result
+  }
+
   function renderShortQueue() {
     const list = $('#short-queue-list')
     if (!list) return
@@ -2599,6 +2803,7 @@
           <span class="q-name">${escapeHtml(item.title)}</span>
           <span class="q-state">${escapeHtml(label)}</span>
           ${item.savedPath ? '<button class="q-btn" data-qaction="reveal" title="在文件夹中显示">↗</button>' : ''}
+          ${item.status === 'done' && item.savedPath ? '<button class="q-btn" data-qaction="enhance" title="补齐清晰度（按上方「补齐」选择）">↑</button>' : ''}
           ${busy ? '' : '<button class="q-btn danger" data-qaction="remove" title="删除记录并删除文件">×</button>'}
         </li>`
       })
@@ -2721,6 +2926,8 @@
       at: Date.now(),
       error: '',
       savedPath: '',
+      // 下载完成后要补到哪一档（'' = 不补）
+      enhance: enhanceLabel(item.enhance) ? item.enhance : '',
     }
     state.shortQueue.push(entry)
     saveShortDownloadRecord(entry)
@@ -2780,6 +2987,16 @@
     })
   }
 
+  // 下载完成（或文件早就下过）后按队列里记的目标补齐清晰度
+  function maybeEnhanceQueueItem(item) {
+    if (!item || !item.savedPath) return
+    const target = enhanceLabel(item.enhance)
+    if (!target) return
+    item.enhance = ''
+    renderShortQueue()
+    startEnhanceForFile(item.savedPath, target, item.title)
+  }
+
   async function processShortQueue() {
     if (state.shortQueueRunning) return
     state.shortQueueRunning = true
@@ -2814,6 +3031,7 @@
           skipped += 1
           saveShortDownloadRecord(item)
           renderShortQueue()
+          maybeEnhanceQueueItem(item)
           continue
         }
         if (!response?.ok) {
@@ -2835,6 +3053,7 @@
         if (snapshot && snapshot.status !== 'running') applyShortDownloadState(snapshot)
         else await waitForShortDownload(response.id)
         state.shortActiveDownload = ''
+        maybeEnhanceQueueItem(item)
       }
     } finally {
       state.shortQueueRunning = false
@@ -2855,7 +3074,7 @@
     return { url: quality.originalUrl || quality.url || '', dash: null }
   }
 
-  function downloadShortCurrent() {
+  function downloadShortCurrent({ enhance = '' } = {}) {
     const result = state.shortResult
     const quality = currentShortQuality()
     if (!result || !quality) {
@@ -2879,9 +3098,32 @@
       cookie: result.cookie,
       subdir,
       platform: result.platformName,
+      enhance,
     })
-    toast(isSeries ? '已加入下载队列，保存到剧名文件夹' : '已加入下载队列', 'ok')
+    const label = enhanceLabel(enhance)
+    toast(
+      label
+        ? `已加入下载队列，下完自动补齐到 ${label}`
+        : isSeries
+          ? '已加入下载队列，保存到剧名文件夹'
+          : '已加入下载队列',
+      'ok',
+    )
     processShortQueue()
+  }
+
+  // 「下载并补齐」：先把原片下下来，再交给本机 ffmpeg 补到 1080P / 4K
+  function downloadShortWithEnhance() {
+    const target = enhanceTargetFromUi()
+    if (!target) {
+      toast('先在「补齐」里选 1080P 或 4K', 'warn')
+      return
+    }
+    if (!state.enhance?.available) {
+      toast('本机还没有 ffmpeg：先在右侧「画质补齐」里点「选择 ffmpeg.exe」', 'warn', 7000)
+      return
+    }
+    downloadShortCurrent({ enhance: target })
   }
 
   async function downloadShortSeries() {
@@ -2891,6 +3133,20 @@
     if (!indexes.length) {
       toast('先勾选要下载的分集', 'warn')
       return
+    }
+    // 短剧整包补齐：集数多时先确认，避免一次排几十集 4K 编码
+    let enhance = enhanceTargetFromUi()
+    if (enhance && !state.enhance?.available) {
+      toast('本机还没有 ffmpeg，这次只下载原片；补齐需要先指定 ffmpeg.exe', 'warn', 7000)
+      enhance = ''
+    }
+    if (enhance && indexes.length > 3) {
+      const label = enhanceLabel(enhance)
+      const tip =
+        `给 ${indexes.length} 集都补齐到 ${label}？\n\n` +
+        '每集都要重新编码（1080P 大约 1–3 分钟/集，4K 更慢），原片会保留。\n' +
+        '只想补一两集的话，可以先只勾选那几集。'
+      if (!window.confirm(tip)) return
     }
     const subdir = result.seriesTitle || result.title || '短剧'
     let added = 0
@@ -2943,11 +3199,18 @@
         cookie,
         subdir,
         platform: result.platformName,
+        enhance,
       })
       added += 1
     }
     setStatus(`已加入 ${added} 集下载任务`)
-    toast(added ? `已加入 ${added} 集，开始下载到「${subdir}」文件夹` : '没有可下载的分集', added ? 'ok' : 'warn')
+    const label = enhanceLabel(enhance)
+    toast(
+      added
+        ? `已加入 ${added} 集，开始下载到「${subdir}」文件夹${label ? `，下完会自动补齐到 ${label}` : ''}`
+        : '没有可下载的分集',
+      added ? 'ok' : 'warn',
+    )
     renderShortQueue()
     processShortQueue()
   }
@@ -3948,10 +4211,10 @@
     return Array.isArray(window.APP_CHANGELOG) ? window.APP_CHANGELOG : []
   }
 
-  function openChangelog(version = '') {
+  function openChangelog(version = '', options = {}) {
     const modal = $('#changelog-modal')
     if (!modal) return
-    renderChangelog(version)
+    renderChangelog(version, options)
     modal.hidden = false
     try {
       $('#changelog-close').focus()
@@ -3966,7 +4229,28 @@
     modal.hidden = true
   }
 
-  function renderChangelog(version) {
+  // 每次升级后第一次进入自动弹一次本次更新内容；弹过就把版本号记进配置，之后只从设置里看
+  function maybeShowWhatsNew() {
+    const version = String(state.info?.version || '')
+    if (!version) return
+    if (state.info?.smoke || state.info?.skipWhatsNew) return
+    const seen = String(state.config?.lastSeenVersion || '')
+    if (seen === version) return
+    // 先落盘再弹，用户看完不关、直接关窗口也不会下一轮又弹
+    Promise.resolve(window.desktop.saveSettings({ lastSeenVersion: version }))
+      .then((config) => {
+        if (config) state.config = config
+      })
+      .catch(() => {})
+    const entry = changelogData().find(
+      (item) => item.version === version && Array.isArray(item.items) && item.items.length,
+    )
+    if (!entry) return
+    const banner = seen ? `已更新到 v${version} · 这一版改了这些` : `第一次打开 v${version} · 这是这一版的内容`
+    setTimeout(() => openChangelog(version, { banner }), 700)
+  }
+
+  function renderChangelog(version, options = {}) {
     const data = changelogData()
     const nav = $('#changelog-nav')
     const content = $('#changelog-content')
@@ -3989,7 +4273,9 @@
           }</button>`,
       )
       .join('')
+    const banner = String(options.banner || '')
     content.innerHTML = `
+      ${banner ? `<div class="changelog-fresh">${escapeHtml(banner)}</div>` : ''}
       <div class="changelog-version">
         <h3>v${escapeHtml(selected.version)}${selected === data[0] ? '<em>最新版本</em>' : ''}</h3>
         <p class="changelog-title">${selected.title}</p>
@@ -4565,6 +4851,38 @@
     })
     $('#short-play').addEventListener('click', () => playShortQuality())
     $('#short-download').addEventListener('click', () => downloadShortCurrent())
+    $('#short-enhance-target').addEventListener('change', () => updateShortEnhanceHint())
+    $('#short-enhance-download').addEventListener('click', () => downloadShortWithEnhance())
+    $('#short-enhance-pick').addEventListener('click', () => pickFfmpeg())
+    $('#short-enhance-clear').addEventListener('click', async () => {
+      if (!state.enhanceTasks.length) return
+      let tasks = null
+      try {
+        tasks = await window.desktop.enhanceClear()
+      } catch (error) {
+        toast(`清理失败：${String(error?.message || error)}`, 'error')
+        return
+      }
+      state.enhanceTasks = Array.isArray(tasks) ? tasks : []
+      renderEnhanceTasks()
+      toast('已清理补齐记录（文件都还在原处）', 'ok')
+    })
+    $('#short-enhance-list').addEventListener('click', async (event) => {
+      const button = event.target.closest('[data-eaction]')
+      const row = event.target.closest('.short-queue-item')
+      if (!button || !row) return
+      event.stopPropagation()
+      const action = button.dataset.eaction
+      if (action === 'reveal') {
+        const shown = row.dataset.file ? await window.desktop.enhanceReveal(row.dataset.file) : false
+        if (!shown) toast('成片已经不在下载目录里了', 'warn')
+        return
+      }
+      if (action === 'cancel') {
+        const ok = await window.desktop.enhanceCancel(row.dataset.id)
+        if (!ok) toast('这个补齐任务已经结束了', 'warn')
+      }
+    })
     $('#short-open').addEventListener('click', () => {
       const url = state.shortResult?.pageUrl || normalizeUrlText($('#short-url-input').value)
       if (!isHttpUrl(url)) return
@@ -4604,7 +4922,14 @@
         if (!shown) toast('文件已经不在下载目录里了', 'warn')
         return
       }
+      if (button.dataset.qaction === 'enhance') {
+        // 已经下好的文件直接补：优先用这条任务记下的目标，其次是上方「补齐」下拉
+        const target = enhanceLabel(item.enhance) ? item.enhance : enhanceTargetFromUi() || '1080p'
+        await startEnhanceForFile(item.savedPath, target, item.title)
+        return
+      }
       if (button.dataset.qaction === 'remove') await removeShortDownloadRecord(item)
+      return
     })
     $('#short-open-folder').addEventListener('click', () => window.desktop.openDownloadFolder())
 
@@ -5470,6 +5795,7 @@
       if (update.status === 'downloaded') toast(`新版本 v${update.version || ''} 已下载，重启后生效`, 'ok', 6000)
     })
     window.desktop.onDownloadState?.(onDownloadState)
+    window.desktop.onEnhanceState?.((update) => applyEnhanceState(update))
     window.desktop.onCastState?.((snapshot) => applyCastState(snapshot))
 
     // 拖拽链接
@@ -5630,6 +5956,7 @@
           }))
         : []
       renderShortQueue()
+      refreshEnhanceStatus()
       state.shortHistory = Array.isArray(state.config.shortHistory) ? state.config.shortHistory : []
       renderShortHistory()
       window.MusicUI?.init()
@@ -5651,6 +5978,7 @@
       const updateState = await window.desktop.getUpdateState()
       feedList.innerHTML = (updateState.feeds || []).map((feed) => `<li>${escapeHtml(feed)}</li>`).join('')
       if (state.mode === 'long') setStatus(`就绪 · 共 ${state.config.lines.filter((line) => line.enabled).length} 条可用线路`)
+      maybeShowWhatsNew()
     } catch (error) {
       console.error(error)
       setStatus('初始化失败')
@@ -5683,6 +6011,12 @@
     switchMode,
     resolveShortFromUrl,
     renderShortQueue,
+    renderShortResult,
+    refreshEnhanceStatus,
+    renderEnhanceTasks,
+    renderEnhanceStatus,
+    openChangelog,
+    maybeShowWhatsNew,
     showError,
     toast,
     diagnostics,

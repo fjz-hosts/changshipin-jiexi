@@ -144,6 +144,19 @@
   color: rgba(180, 245, 214, 0.9);
 }
 
+/* 升级后第一次进入自动弹出来时的提示条 */
+.changelog-fresh {
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  border: 1px solid rgba(63, 162, 255, 0.35);
+  background: linear-gradient(135deg, rgba(63, 162, 255, 0.16), rgba(63, 162, 255, 0.05));
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  color: #bfe0ff;
+}
+
 /* ==========================================================================
    使用教程：图文 / 视频两个页签
    ========================================================================== */
