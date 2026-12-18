@@ -15,9 +15,6 @@ tools/_audiovisual/
 tools/webview-probe/shots/
 tools/webview-probe/probe-result.json
 
-# 打包进安装包的 ffmpeg（77MB，scripts/fetch-ffmpeg.mjs 构建前自动获取，不入库）
-desktop/electron/vendor/ffmpeg/
-
 # 日志与系统文件
 *.log
 *.exe

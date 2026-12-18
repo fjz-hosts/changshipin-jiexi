@@ -77,4 +77,24 @@ function removeFileInRoot(rawPath, rootDir) {
   }
 }
 
-module.exports = { isPathInside, pruneEmptyDirs, removeFileInRoot }
+// 画质补齐写出来的成片：路径是我们自己定的（视频原片同目录），可能在下载目录之外
+// （用户把原片存在别处时）。这类文件只允许删媒体文件本身，不碰目录、不往上清空目录。
+function removeOwnedMediaFile(rawPath) {
+  const file = String(rawPath || '').trim()
+  if (!file) return { removed: false, missing: true }
+  const target = path.resolve(file)
+  if (!/\.(?:mp4|m4v|ts|flv|mkv|mov|webm)$/i.test(target)) {
+    return { removed: false, error: '不是媒体文件，已跳过删除' }
+  }
+  try {
+    if (!fs.existsSync(target)) return { removed: false, missing: true }
+    if (fs.lstatSync(target).isDirectory()) return { removed: false, error: '目标不是文件' }
+    const result = deleteFile(target)
+    if (!result.ok) return { removed: false, error: result.error || '文件没有删掉' }
+    return { removed: !result.missing, missing: Boolean(result.missing), method: result.method }
+  } catch (error) {
+    return { removed: false, error: String(error?.message || error).slice(0, 160) }
+  }
+}
+
+module.exports = { isPathInside, pruneEmptyDirs, removeFileInRoot, removeOwnedMediaFile }

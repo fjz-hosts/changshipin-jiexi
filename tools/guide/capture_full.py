@@ -836,13 +836,13 @@ def short_state(c, http_port):
           box(c, '#short-enhance-hint', 3, badge='right')],
          dim=0.3, crop=enhance_crop, width=1200)
 
-    # 6) 画质补齐面板：ffmpeg 状态 + 任务进度 + 取消 / 定位
+    # 6) 画质补齐面板：云端画质环境 + 任务阶段 + 取消 / 定位
     js(c, """(() => {
       const s = window.__app.getState();
-      s.enhance = { available: true, version: 'ffmpeg version 2025-09-04-git-2611874a50-full_build', path: 'D:\\\\ffmpeg\\\\ffmpeg.exe' };
+      s.enhance = { cloud: true, available: true, version: 'mediakit-cli 0.2.2', path: 'C:\\\\Users\\\\Public\\\\mediakit-cli.exe' };
       s.enhanceTasks = [
-        { id: 'e1', status: 'running', percent: 42, title: '铃芽之旅 第1集', target: '1080p', label: '1080P', platform: '哔哩哔哩', sourcePath: 'D:\\\\音视频解析下载\\\\铃芽之旅\\\\第1集.mp4', outputPath: 'D:\\\\音视频解析下载\\\\铃芽之旅\\\\第1集 1080P.mp4' },
-        { id: 'e2', status: 'done', percent: 100, title: '九零：我家孩子是天师 第1集', target: '1080p', label: '1080P', platform: '红果短剧', sourcePath: 'D:\\\\音视频解析下载\\\\九零\\\\第1集.mp4', outputPath: 'D:\\\\音视频解析下载\\\\九零\\\\第1集 1080P.mp4' },
+        { id: 'e1', status: 'running', stage: '云端 AI 超分处理中', percent: 34, elapsed: 96, title: '铃芽之旅 第1集', target: '1080p', label: '1080P', platform: '哔哩哔哩', sourcePath: 'D:\\\\音视频解析下载\\\\铃芽之旅\\\\第1集.mp4', outputPath: 'D:\\\\音视频解析下载\\\\铃芽之旅\\\\第1集 1080P.mp4' },
+        { id: 'e2', status: 'done', percent: 100, elapsed: 268, title: '九零：我家孩子是天师 第1集', target: '1080p', label: '1080P', platform: '红果短剧', sourcePath: 'D:\\\\音视频解析下载\\\\九零\\\\第1集.mp4', outputPath: 'D:\\\\音视频解析下载\\\\九零\\\\第1集 1080P.mp4' },
       ];
       window.__app.renderEnhanceStatus();
       window.__app.renderEnhanceTasks();

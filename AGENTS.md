@@ -114,6 +114,7 @@ node tools\cdp-test8.mjs
 node tools\cdp-test9.mjs
 node tools\cdp-test10.mjs   # 下载记录：持久化 / 单条删除 / 清空（含删文件）
 node tools\cdp-test11.mjs   # 切换平台 / 模式时暂停播放
+node tools\cdp-test12.mjs   # 云端补齐：成片进下载队列 + × 删记录删文件（需本机 mediakit-cli）
 ```
 
 ## 4. 其它约定
@@ -122,11 +123,10 @@ node tools\cdp-test11.mjs   # 切换平台 / 模式时暂停播放
 - GitHub push 一律带 `-c http.proxy= -c https.proxy=` 绕过失效代理，失败重试。
 - 不要用 PowerShell 5.1 无 BOM 写 `.ps1` / `使用说明.txt`；README 不带 BOM。
 - 版本号只改 `desktop\electron\package.json` 的 `version`；CI 会按 workflow 输入的版本号重新设置。
-- **ffmpeg 随安装包分发，但不入库**：`scripts\fetch-ffmpeg.mjs` 负责把静态构建（含 libx264，约 77MB）取到
-  `desktop\electron\vendor\ffmpeg\ffmpeg.exe`，`extraResources` 装成 `resources\ffmpeg\ffmpeg.exe`。
-  本地 `npm run dist` / `npm run pack` 和 CI 的 `npx electron-builder` 都会先经过
-  `build\ffmpeg-hook.js`（electron-builder 的 `beforePack`）自动跑它，取不到就构建失败，不会出没带 ffmpeg 的包。
-  单文件 77MB 不能进 git（`desktop/electron/vendor/ffmpeg/` 已忽略），换机器后先跑一次 `node scripts\fetch-ffmpeg.mjs --check`。
+- **安装包不再内置 ffmpeg**（1.7.1 起）：画质补齐改走云端 AI 超分，`src\enhance.js` 调本机的
+  `mediakit-cli`（豆包工作环境自带，路径含沙箱 UUID、凭证是账号级 api_key，两者都**不能**进安装包）。
+  检测不到就明确提示不可用，**禁止再退回本地 ffmpeg 插值放大**——1.7.0 就是这么做的，实测体积涨 12 倍、清晰度不如原片，被用户否决。
+  相关旧文件（`scripts\fetch-ffmpeg.mjs`、`build\ffmpeg-hook.js`、`vendor\ffmpeg\`）已删除，别再恢复。
 - 发版记录同步更新：`README.md` 的更新记录、`项目开发交接文档.md` 的版本历史/安装路径/Release 链接。
 - **更新日志是应用内功能，必须同步**：每次发版在 `desktop/electron/src/renderer/changelog.js` 的 `window.APP_CHANGELOG` **最前面**加一条当前版本（版本号与 package.json 一致，写清楚具体改了什么），否则用户点「设置 → 关于 → 更新日志」看不到本次内容。README / 交接文档也要同步。
 - **不要再加入手机端**：用户已明确不要手机版，也不再需要扫码下载。

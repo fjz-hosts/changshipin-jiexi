@@ -683,7 +683,7 @@ async function runSmoke({ app, window, proxy, store }) {
     castDevicesCheck,
   )
 
-  // ---- 3.6 清晰度补齐（短视频：360P / 720P → 1080P / 4K）----
+  // ---- 3.6 清晰度补齐（短视频：360P / 720P → 1080P / 4K，云端 AI 超分）----
   const enhance = require('./enhance')
   const { SHORT_PLATFORMS: SHORT_LIST } = require('./shortvideo')
   const planPortrait = enhance.planEnhance({ width: 720, height: 1280, target: '1080p' })
@@ -700,9 +700,15 @@ async function runSmoke({ app, window, proxy, store }) {
   )
   const planSkip = enhance.planEnhance({ width: 1080, height: 1920, target: '1080p' })
   check(
-    '补齐：源片已经是 1080P 就跳过，不重复编码',
+    '补齐：源片已经是 1080P 就跳过，不重复处理',
     planSkip.skip === true && /不需要/.test(planSkip.reason || ''),
     JSON.stringify(planSkip),
+  )
+  const planTooLong = enhance.planEnhance({ width: 720, height: 1280, duration: 901, target: '1080p' })
+  check(
+    '补齐：超过 10 分钟直接拦下（云端硬限制，不截断）',
+    planTooLong.ok === false && /10 分钟/.test(planTooLong.error || ''),
+    JSON.stringify(planTooLong),
   )
   check(
     '补齐：五个短视频平台都登记了补齐能力（B 站原生 4K 默认不补）',
@@ -727,30 +733,35 @@ async function runSmoke({ app, window, proxy, store }) {
       panel: Boolean(document.querySelector('#short-enhance-list')),
       hint: Boolean(document.querySelector('#short-enhance-hint')),
       api: typeof window.desktop.enhanceStart === 'function',
-      ffmpeg: Boolean(status && status.available),
-      path: (status && status.path) || '',
+      cloud: Boolean(status && status.cloud),
+      note: (status && status.note) || '',
     })
   })()`)
   const enhanceUi = JSON.parse(enhanceUiCheck)
   check(
-    '补齐：界面有 1080P / 4K 入口与 ffmpeg 状态',
+    '补齐：界面有 1080P / 4K 入口，状态显示云端画质环境',
     enhanceUi.select === true &&
       enhanceUi.options.join(',') === ',1080p,4k' &&
       enhanceUi.button === true &&
       enhanceUi.panel === true &&
       enhanceUi.hint === true &&
-      enhanceUi.api === true,
+      enhanceUi.api === true &&
+      enhanceUi.cloud === true,
     enhanceUiCheck,
   )
 
-  // ffmpeg 打包进安装包后落在 resources\ffmpeg\ffmpeg.exe，检测顺序里要能命中
-  const bundledCandidates = enhance
-    .ffmpegCandidates({ resourcesPath: 'C:\\App\\resources', appPath: 'C:\\App\\resources\\app.asar' })
-    .map((item) => item.replace(/\\/g, '/').toLowerCase())
+  // mediakit-cli 不随安装包分发：安装目录与 PATH 的候选要能命中（沙箱目录的枚举由单测覆盖）
+  const cliList = enhance.cliCandidates({
+    env: { LOCALAPPDATA: '', PATH: 'C:\\bin' },
+    appPath: 'C:\\App',
+  })
+  const cliLower = cliList.map((item) => item.replace(/\\/g, '/').toLowerCase())
   check(
-    '补齐：安装包内置的 resources/ffmpeg/ffmpeg.exe 会被自动识别',
-    bundledCandidates.includes('c:/app/resources/ffmpeg/ffmpeg.exe'),
-    bundledCandidates.slice(0, 3).join(' , '),
+    '补齐：mediakit-cli 探测覆盖安装目录 / PATH',
+    cliLower.includes('c:/app/mediakit/mediakit-cli.exe') &&
+      cliLower.includes('c:/bin/mediakit-cli.exe') &&
+      cliLower.includes('mediakit-cli'),
+    cliLower.slice(0, 4).join(' , '),
   )
 
   // ---- 3.7 更新日志：升级后第一次进入自动弹一次 ----

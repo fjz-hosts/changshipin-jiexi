@@ -1,32 +1,57 @@
 'use strict'
 
 /**
- * 清晰度补齐（画质增强）。
+ * 画质补齐（云端 AI 超分）。
  *
- * 短视频平台给到的直链常常只有 360P / 540P / 720P：红果短剧网页版只有 360P，
- * 抖音、快手不少作品也只有 720P。这里在本地把已经下载好的成片重新编码，
- * 把短边补到 1080P 或 4K：
- *   - 缩放用 lanczos，缩完再轻度 unsharp，避免「软」得看不下去；
- *   - 竖屏按短边（宽度）算，横屏按短边（高度）算，长边等比；
- *   - 只动画面，音轨统一转 AAC 192k（源片是 ts / flv 时也稳）；
- *   - 原片保留，新成片放同目录，文件名带 -1080P / -4K；
- *   - 源片本身已经到了目标清晰度就直接跳过（平台原生够清就不用补）。
+ * 短视频平台常常只给到 360P / 540P / 720P（红果短剧网页版只有 360P，抖音、快手不少作品只有 720P）。
+ * 本地用 ffmpeg 插值只是把糊的地方放大，不会长出细节，所以这里改成调用云端 AI 增强：
  *
- * 编码依赖本机 ffmpeg：程序会按 环境变量 → 用户选择 → 安装包内 → PATH →
- * 常见安装目录 的顺序自动找，不捆绑也不用安装包变胖；找不到时界面会给出
- * 「选择 ffmpeg.exe」的入口。
+ *   探测（probe-video-metadata）→ 提交（enhance-video）→ 轮询（query-task）→ 下载成片
+ *
+ * 依赖本机的 mediakit-cli 与它自己的云端凭证（豆包工作环境自带）。这两样都不随安装包分发，
+ * 所以检测不到时界面明确说「未检测到云端画质环境」，**不做任何本地放大兜底**，
+ * 避免再出现「补完还不如原片」的假成片。
+ *
+ * 云端硬限制：时长 ≤ 10 分钟、长边 360–2560、短边 360–1440、文件 < 10GB；
+ * 输出是 24 小时临时链接，所以成片必须立刻下载到本地（原片保留）。
  */
 
 const fs = require('node:fs')
 const path = require('node:path')
+const os = require('node:os')
 const { spawn, spawnSync } = require('node:child_process')
 
 const MEDIA_EXT = /\.(?:mp4|m4v|ts|flv|webm|mkv|mov)$/i
-const MAX_STDERR = 12000
-
+const MAX_OUTPUT = 12000
+// 云端限制（见 mediakit-cli video enhance-video 的入参说明）
+const LIMITS = {
+  maxDuration: 600,
+  longSideMin: 360,
+  longSideMax: 2560,
+  shortSideMin: 360,
+  shortSideMax: 1440,
+  maxSizeGB: 10,
+}
 const TARGETS = {
-  '1080p': { key: '1080p', label: '1080P', shortSide: 1080, crf: 18, preset: 'medium' },
-  '4k': { key: '4k', label: '4K', shortSide: 2160, crf: 20, preset: 'fast' },
+  '1080p': {
+    key: '1080p',
+    label: '1080P',
+    shortSide: 1080,
+    resolution: '1080p',
+    toolVersion: 'standard',
+    scene: 'ugc',
+    estimateFactor: 20,
+  },
+  '4k': {
+    key: '4k',
+    label: '4K',
+    shortSide: 2160,
+    resolution: '4k',
+    toolVersion: 'professional',
+    enhanceStyle: 'hd',
+    bitrateLevel: 'high',
+    estimateFactor: 30,
+  },
 }
 
 function normalizeTarget(value) {
@@ -42,52 +67,82 @@ function targetInfo(value) {
   return key ? TARGETS[key] : null
 }
 
-// 从 `ffmpeg -i xxx` 的 stderr 里读时长 / 分辨率 / 有没有音轨
-function parseProbe(text) {
-  const raw = String(text || '')
-  const durationMatch = raw.match(/Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/)
-  const duration = durationMatch
-    ? Number(durationMatch[1]) * 3600 + Number(durationMatch[2]) * 60 + Number(durationMatch[3])
-    : 0
-  const videoLine = raw.split(/\r?\n/).find((line) => /#\d+:\d+.*Video:/.test(line)) || ''
-  const sizeMatch = videoLine.match(/(\d{2,5})x(\d{2,5})/)
-  const width = sizeMatch ? Number(sizeMatch[1]) : 0
-  const height = sizeMatch ? Number(sizeMatch[2]) : 0
-  const hasAudio = /#\d+:\d+.*Audio:/.test(raw)
-  return { duration, width, height, hasAudio }
+// 云端返回的 JSON 里既有 task 字段也有 probe 元数据，统一从文本里取第一个 JSON 对象
+function parseCliJson(text) {
+  const raw = String(text || '').trim()
+  if (!raw) return null
+  const start = raw.indexOf('{')
+  const end = raw.lastIndexOf('}')
+  if (start < 0 || end <= start) return null
+  try {
+    return JSON.parse(raw.slice(start, end + 1))
+  } catch {
+    return null
+  }
 }
 
-// 目标清晰度 → 缩放计划。竖屏视频的「1080P」是宽 1080，横屏是宽 1920，
-// 所以这里统一按短边算，长边等比（-2 保证是偶数，libx264 要求）。
-function planEnhance({ width, height, target }) {
+// probe-video-metadata 的终态 → { width, height, duration, hasAudio, size }
+function parseProbe(payload) {
+  const video = payload?.video_stream_meta || {}
+  const audio = payload?.audio_stream_meta || null
+  const format = payload?.format_meta || {}
+  const width = Number(video.width) || 0
+  const height = Number(video.height) || 0
+  return {
+    width,
+    height,
+    duration: Number(video.duration) || Number(format.duration) || 0,
+    hasAudio: Boolean(audio),
+    size: Number(format.size) || 0,
+    codec: String(video.codec || ''),
+    fps: Number(video.fps) || 0,
+  }
+}
+
+// 目标清晰度 → 计划（skip / 拦截 / 目标尺寸估算）
+function planEnhance({ width, height, duration = 0, size = 0, target } = {}) {
   const info = targetInfo(target)
   if (!info) return { ok: false, error: '补齐目标只支持 1080P / 4K' }
   const w = Number(width) || 0
   const h = Number(height) || 0
-  if (!w || !h) return { ok: false, error: '没有读到视频分辨率，可能不是标准 MP4' }
+  if (!w || !h) return { ok: false, error: '没有读到视频分辨率，可能不是标准视频' }
+  const longSide = Math.max(w, h)
   const shortSide = Math.min(w, h)
+  const seconds = Number(duration) || 0
+
+  if (seconds > LIMITS.maxDuration + 0.5) {
+    return {
+      ok: false,
+      error: `云端画质增强最多支持 10 分钟，这个视频 ${Math.round(seconds / 60)} 分钟，处理不了`,
+    }
+  }
+  if (longSide < LIMITS.longSideMin || longSide > LIMITS.longSideMax) {
+    return { ok: false, error: `云端只支持长边 360–2560，源片是 ${longSide}，先降到 2560 以内再补` }
+  }
+  if (shortSide < LIMITS.shortSideMin || shortSide > LIMITS.shortSideMax) {
+    return { ok: false, error: `云端只支持短边 360–1440，源片是 ${shortSide}` }
+  }
+  if (size && size > LIMITS.maxSizeGB * 1024 * 1024 * 1024) {
+    return { ok: false, error: `文件超过 ${LIMITS.maxSizeGB}GB，先压缩再补` }
+  }
   if (shortSide >= info.shortSide) {
     return {
       ok: true,
       skip: true,
       target: info.key,
       label: info.label,
-      reason: `源片短边已经是 ${shortSide}P，达到 ${info.label}，不需要再补齐`,
-      filter: '',
+      reason: `源片短边已经是 ${shortSide}P，达到 ${info.label}，不需要再补`,
       shortSide,
-      upscale: 1,
     }
   }
+
   const portrait = h >= w
-  const scale = portrait ? `scale=${info.shortSide}:-2` : `scale=-2:${info.shortSide}`
-  const filter = `${scale}:flags=lanczos,unsharp=5:5:0.7:5:5:0`
   const even = (value) => Math.max(2, Math.round(value / 2) * 2)
   return {
     ok: true,
     skip: false,
     target: info.key,
     label: info.label,
-    filter,
     width: portrait ? info.shortSide : even((w / h) * info.shortSide),
     height: portrait ? even((h / w) * info.shortSide) : info.shortSide,
     shortSide,
@@ -96,90 +151,75 @@ function planEnhance({ width, height, target }) {
   }
 }
 
-function buildEnhanceArgs({ input, output, filter, target = '1080p', hasAudio = true }) {
+// enhance-video 的参数（按目标档位给 standard / professional，帧率不传，保持源帧率）
+function buildEnhanceArgs({ input, target = '1080p', token = '' }) {
   const info = targetInfo(target) || TARGETS['1080p']
   const args = [
-    '-hide_banner',
-    '-nostdin',
-    '-y',
-    '-i',
+    'video',
+    'enhance-video',
+    '--video-url',
     String(input),
-    '-vf',
-    String(filter),
-    '-map',
-    '0:v:0',
+    '--resolution',
+    info.resolution,
+    '--tool-version',
+    info.toolVersion,
   ]
-  if (hasAudio) args.push('-map', '0:a:0?')
-  args.push(
-    '-c:v',
-    'libx264',
-    '-preset',
-    info.preset,
-    '-crf',
-    String(info.crf),
-    '-pix_fmt',
-    'yuv420p',
-    '-movflags',
-    '+faststart',
-  )
-  if (hasAudio) args.push('-c:a', 'aac', '-b:a', '192k')
-  else args.push('-an')
-  args.push(String(output))
+  if (info.scene) args.push('--scene', info.scene)
+  if (info.enhanceStyle) args.push('--enhance-style', info.enhanceStyle)
+  if (info.bitrateLevel) args.push('--bitrate-level', info.bitrateLevel)
+  if (token) args.push('--client-token', token)
   return args
 }
 
-// ffmpeg 的进度行形如 `frame= 512 fps=.. time=00:00:12.34 bitrate=...`，
-// 一次 data 里可能有多行，取最后一个。
-function parseProgressTime(text) {
-  const matches = String(text || '').match(/time=(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/g)
-  if (!matches || !matches.length) return 0
-  const last = matches[matches.length - 1].slice(5)
-  const parts = last.split(':')
-  return Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2])
+function taskStatus(payload) {
+  const raw = String(payload?.status || '').toLowerCase()
+  if (raw === 'completed' || raw === 'success' || raw === 'succeeded') return 'completed'
+  if (raw === 'failed' || raw === 'error' || raw === 'cancelled' || raw === 'canceled') return 'failed'
+  if (raw === 'queued' || raw === 'pending' || raw === 'waiting') return 'queued'
+  return 'running'
 }
 
-// 按优先级列出可能的 ffmpeg 位置（去重，Windows 路径大小写不敏感）
-function ffmpegCandidates({ env = process.env, resourcesPath = '', appPath = '', extraPath = '' } = {}) {
+function taskVideoUrl(payload) {
+  return String(payload?.video_url || payload?.output?.video_url || payload?.result?.video_url || '')
+}
+
+function taskError(payload) {
+  const raw = payload?.error || payload?.error_message || payload?.message || payload?.fail_reason || ''
+  if (typeof raw === 'string') return raw.slice(0, 200)
+  if (raw && typeof raw === 'object') return String(raw.message || raw.msg || raw.code || JSON.stringify(raw)).slice(0, 200)
+  return ''
+}
+
+// mediakit-cli 的候选位置：环境变量 → 用户指定 → 安装目录 → PATH → 豆包工作环境的沙箱目录
+function cliCandidates({ env = process.env, appPath = '', extraPath = '' } = {}) {
   const list = []
   const push = (value) => {
     const text = String(value || '').trim()
     if (text) list.push(text)
   }
-  push(env.CHANGSPIN_FFMPEG)
+  push(env.CHANGSPIN_MEDIAKIT)
   push(extraPath)
-  if (resourcesPath) {
-    push(path.join(resourcesPath, 'ffmpeg', 'ffmpeg.exe'))
-    push(path.join(resourcesPath, 'ffmpeg.exe'))
-    push(path.join(resourcesPath, 'bin', 'ffmpeg.exe'))
-  }
   if (appPath) {
-    push(path.join(appPath, 'ffmpeg', 'ffmpeg.exe'))
-    push(path.join(appPath, 'vendor', 'ffmpeg', 'ffmpeg.exe'))
+    push(path.join(appPath, 'mediakit', 'mediakit-cli.exe'))
+    push(path.join(appPath, 'vendor', 'mediakit', 'mediakit-cli.exe'))
   }
   const pathValue = String(env.PATH || env.Path || '')
   for (const dir of pathValue.split(path.delimiter)) {
-    if (dir) push(path.join(dir, 'ffmpeg.exe'))
+    if (dir) push(path.join(dir, 'mediakit-cli.exe'))
   }
   const local = String(env.LOCALAPPDATA || '')
-  const profile = String(env.USERPROFILE || '')
-  const programFiles = String(env.ProgramFiles || '')
-  const programFilesX86 = String(env['ProgramFiles(x86)'] || '')
-  for (const drive of ['C:', 'D:', 'E:']) {
-    push(`${drive}\\ffmpeg\\bin\\ffmpeg.exe`)
-    push(`${drive}\\ffmpeg\\ffmpeg.exe`)
-  }
   if (local) {
-    push(path.join(local, 'ffmpeg', 'ffmpeg.exe'))
-    push(path.join(local, 'Programs', 'ffmpeg', 'bin', 'ffmpeg.exe'))
-    push(path.join(local, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe'))
+    // 豆包工作环境的默认位置：...\sandbox_envs_dir\envs\<uuid>\override_dlcs\mediakit-cli.exe
+    const envRoot = path.join(local, 'Doubao', 'User Data', 'Default', 'sandbox_envs_dir', 'envs')
+    try {
+      for (const name of fs.readdirSync(envRoot)) {
+        push(path.join(envRoot, name, 'override_dlcs', 'mediakit-cli.exe'))
+      }
+    } catch {
+      /* 没装豆包工作环境时忽略 */
+    }
   }
-  if (profile) push(path.join(profile, 'scoop', 'shims', 'ffmpeg.exe'))
-  if (profile) push(path.join(profile, 'scoop', 'apps', 'ffmpeg', 'current', 'bin', 'ffmpeg.exe'))
-  if (programFiles) push(path.join(programFiles, 'ffmpeg', 'bin', 'ffmpeg.exe'))
-  if (programFilesX86) push(path.join(programFilesX86, 'ffmpeg', 'bin', 'ffmpeg.exe'))
-  push('C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe')
-  push('ffmpeg')
-
+  push('mediakit-cli')
   const seen = new Set()
   return list.filter((item) => {
     const key = item.toLowerCase()
@@ -189,33 +229,62 @@ function ffmpegCandidates({ env = process.env, resourcesPath = '', appPath = '',
   })
 }
 
-function probeBinary(exe) {
-  try {
-    const result = spawnSync(exe, ['-hide_banner', '-version'], {
-      encoding: 'utf8',
-      timeout: 8000,
-      windowsHide: true,
+function runCli(exe, args, { timeout = 120000 } = {}) {
+  return new Promise((resolve) => {
+    let out = ''
+    let err = ''
+    let child = null
+    try {
+      child = spawn(exe, args, { windowsHide: true })
+    } catch (error) {
+      resolve({ ok: false, code: -1, out: '', err: String(error?.message || error), child: null })
+      return
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {
+        /* 忽略 */
+      }
+    }, timeout)
+    child.stdout?.on('data', (chunk) => {
+      out = (out + String(chunk)).slice(-MAX_OUTPUT * 2)
     })
-    if (result.status !== 0) return { ok: false, error: (result.stderr || '').split(/\r?\n/)[0] || '' }
-    const version = String(result.stdout || '').split(/\r?\n/)[0].trim()
-    return { ok: true, version }
-  } catch (error) {
-    return { ok: false, error: String(error?.message || error) }
-  }
+    child.stderr?.on('data', (chunk) => {
+      err = (err + String(chunk)).slice(-MAX_OUTPUT)
+    })
+    const done = (code, extra = '') => {
+      clearTimeout(timer)
+      resolve({ ok: code === 0, code, out, err: extra || err, child: null })
+    }
+    child.on('error', (error) => done(-1, String(error?.message || error)))
+    child.on('close', (code) => done(code === null ? -1 : code))
+  })
 }
 
-function detectFfmpeg(options = {}) {
-  const candidates = ffmpegCandidates(options)
+function detectCli({ env = process.env, appPath = '', extraPath = '' } = {}) {
+  const candidates = cliCandidates({ env, appPath, extraPath })
   for (const candidate of candidates) {
-    const isBare = !path.isAbsolute(candidate)
+    const isBare = !path.isAbsolute(candidate) && !candidate.includes('\\') && !candidate.includes('/')
     if (!isBare && !fs.existsSync(candidate)) continue
-    const probe = probeBinary(candidate)
-    if (probe.ok) return { available: true, path: candidate, version: probe.version, error: '' }
+    const version = spawnSync(candidate, ['--version'], { encoding: 'utf8', timeout: 15000, windowsHide: true })
+    const versionText = `${version.stdout || ''}${version.stderr || ''}`.trim()
+    if (version.status !== 0 || !/mediakit-cli/i.test(versionText)) continue
+    const doctor = spawnSync(candidate, ['doctor'], { encoding: 'utf8', timeout: 20000, windowsHide: true })
+    const payload = parseCliJson(`${doctor.stdout || ''}`)
+    if (!payload || payload.cloud_ready !== true) continue
+    return {
+      available: true,
+      path: candidate,
+      version: versionText.split(/\r?\n/)[0].trim(),
+      endpoint: String(payload.endpoint || ''),
+      error: '',
+    }
   }
-  return { available: false, path: '', version: '', error: '没有找到 ffmpeg' }
+  return { available: false, path: '', version: '', endpoint: '', error: '没有找到可用的 mediakit-cli' }
 }
 
-// 输出文件名：`名字 1080P.mp4`，已存在就加 (1)(2)，不覆盖任何已有文件
+// 成片文件名：`名字 1080P.mp4`，重名加 (1)(2)，不覆盖任何已有文件
 function outputPathFor(sourcePath, label) {
   const dir = path.dirname(sourcePath)
   const ext = path.extname(sourcePath)
@@ -229,12 +298,19 @@ function outputPathFor(sourcePath, label) {
   return candidate
 }
 
+function elapsedText(ms) {
+  const total = Math.max(0, Math.round(ms / 1000))
+  const m = Math.floor(total / 60)
+  const s = total % 60
+  return m ? `${m} 分 ${String(s).padStart(2, '0')} 秒` : `${s} 秒`
+}
+
 class Enhancer {
-  constructor({ store = null, log = () => {}, onState = () => {}, resourcesPath = '', appPath = '' } = {}) {
+  constructor({ store = null, log = () => {}, onState = () => {}, appPath = '', onDone = null } = {}) {
     this.store = store
     this.log = log
     this.onState = onState
-    this.resourcesPath = resourcesPath
+    this.onDone = onDone
     this.appPath = appPath
     this.jobs = new Map()
     this.queue = []
@@ -246,40 +322,38 @@ class Enhancer {
   detect({ refresh = false } = {}) {
     if (!refresh && this.detected) return this.detected
     const extraPath = String(this.store?.get?.('enhanceFfmpeg') || '')
-    this.detected = detectFfmpeg({
-      env: process.env,
-      resourcesPath: this.resourcesPath,
-      appPath: this.appPath,
-      extraPath,
-    })
-    if (this.detected.available) {
-      this.log?.(`[画质补齐] 使用 ffmpeg：${this.detected.path}`)
-    } else {
-      this.log?.('[画质补齐] 本机没有找到 ffmpeg，需要用户在界面里选择')
-    }
+    this.detected = detectCli({ env: process.env, appPath: this.appPath, extraPath })
+    this.log?.(
+      this.detected.available
+        ? `[画质补齐] 云端增强可用：${this.detected.path}`
+        : '[画质补齐] 没有找到 mediakit-cli，云端增强不可用',
+    )
     return this.detected
   }
 
-  useFfmpeg(file) {
+  useCli(file) {
     const exe = String(file || '').trim()
-    if (!exe) return { ok: false, error: '没有选择 ffmpeg.exe' }
+    if (!exe) return { ok: false, error: '没有选择 mediakit-cli.exe' }
     if (!fs.existsSync(exe)) return { ok: false, error: '这个路径下没有找到文件' }
-    const probe = probeBinary(exe)
-    if (!probe.ok) return { ok: false, error: `这个文件不是可用的 ffmpeg（${probe.error || '版本检测失败'}）` }
+    const probe = detectCli({ env: { ...process.env, CHANGSPIN_MEDIAKIT: exe }, appPath: '', extraPath: '' })
+    if (!probe.available) {
+      return { ok: false, error: '这个程序用不了：不是 mediakit-cli，或者本机没有配置好云端凭证' }
+    }
     this.store?.saveSettings?.({ enhanceFfmpeg: exe })
-    this.detected = { available: true, path: exe, version: probe.version, error: '' }
-    return { ok: true, path: exe, version: probe.version }
+    this.detected = probe
+    return { ok: true, path: probe.path, version: probe.version }
   }
 
   status({ refresh = false } = {}) {
     const detected = this.detect({ refresh })
     return {
+      cloud: true,
       available: Boolean(detected.available),
       path: detected.path || '',
       version: detected.version || '',
       note: detected.available
-        ? ''
-        : '没有找到自带 ffmpeg（正常安装时它在程序目录的 resources\\ffmpeg 下）。可以点「选择 ffmpeg.exe」指到任意一个 ffmpeg，也可以先到 gyan.dev 下载一个解压后再指过来。',
+        ? '云端 AI 超分：时长 ≤ 10 分钟，4K 要等比较久'
+        : '没有找到 mediakit-cli（豆包工作环境自带）。这个能力不随安装包分发，需要本机已经配置好云端画质增强环境。',
       tasks: this.list(),
     }
   }
@@ -292,7 +366,9 @@ class Enhancer {
     return {
       id: job.id,
       status: job.status,
+      stage: job.stage || '',
       percent: job.percent,
+      elapsed: job.startedAt ? Math.round(((job.finishedAt || Date.now()) - job.startedAt) / 1000) : 0,
       title: job.title,
       platform: job.platform,
       target: job.target,
@@ -317,84 +393,124 @@ class Enhancer {
     }
   }
 
-  probeFile(file) {
+  async call(args, options = {}) {
     const detected = this.detect()
-    if (!detected.available) return { ok: false, error: '没有找到 ffmpeg' }
-    const result = spawnSync(detected.path, ['-hide_banner', '-i', String(file)], {
-      encoding: 'utf8',
-      timeout: 20000,
-      windowsHide: true,
-    })
-    // ffmpeg -i 只读头部，正常也会以 1 退出，信息在 stderr
-    const info = parseProbe(result.stderr || result.stdout || '')
-    if (!info.width || !info.height) return { ok: false, error: '读不到视频分辨率，可能不是标准 MP4' }
+    if (!detected.available) return { ok: false, payload: null, error: '没有找到 mediakit-cli' }
+    const result = await runCli(detected.path, args, options)
+    const payload = parseCliJson(result.out)
+    if (result.code !== 0) {
+      return {
+        ok: false,
+        payload,
+        error: taskError(payload) || this.errorLine(result.err) || `mediakit-cli 退出码 ${result.code}`,
+      }
+    }
+    if (payload && payload.success === false) {
+      return { ok: false, payload, error: taskError(payload) || '云端返回失败' }
+    }
+    return { ok: true, payload, error: '' }
+  }
+
+  // 云端探测：拿分辨率 / 时长 / 是否有音轨
+  async probeFile(file) {
+    const target = path.resolve(String(file || ''))
+    if (!target || !fs.existsSync(target)) return { ok: false, error: '文件不存在（可能已被移动或删除）' }
+    const submit = await this.call(['video', 'probe-video-metadata', '--video-url', target], { timeout: 180000 })
+    if (!submit.ok) return { ok: false, error: submit.error }
+    const taskId = String(submit.payload?.task_id || '')
+    if (!taskId) return { ok: false, error: '云端没有返回任务号' }
+    const done = await this.waitTask(taskId, { maxMs: 180000 })
+    if (!done.ok) return { ok: false, error: done.error }
+    const info = parseProbe(done.payload)
+    if (!info.width || !info.height) return { ok: false, error: '读不到视频分辨率，可能不是标准视频' }
     return { ok: true, ...info }
   }
 
-  start({ sourcePath, target = '1080p', title = '', platform = '' } = {}) {
+  async waitTask(taskId, { maxMs = 0, onTick = null } = {}) {
+    const started = Date.now()
+    let interval = 4000
+    for (;;) {
+      const result = await this.call(['shared', 'query-task', '--task-id', taskId], { timeout: 90000 })
+      const status = taskStatus(result.payload)
+      if (status === 'completed') return { ok: true, payload: result.payload }
+      if (status === 'failed') {
+        return { ok: false, error: taskError(result.payload) || result.error || '云端任务失败', payload: result.payload }
+      }
+      onTick?.(result.payload, Date.now() - started)
+      if (maxMs && Date.now() - started > maxMs) {
+        return { ok: false, error: '等待云端超时，稍后再试', payload: result.payload }
+      }
+      await new Promise((resolve) => setTimeout(resolve, interval))
+      interval = Math.min(20000, Math.round(interval * 1.3))
+    }
+  }
+
+  async start({ sourcePath, target = '1080p', title = '', platform = '' } = {}) {
     const detected = this.detect()
     if (!detected.available) {
-      return { ok: false, error: '本机没有找到 ffmpeg，先在「画质补齐」里选择 ffmpeg.exe' }
+      return {
+        ok: false,
+        error: '本机没有云端画质增强环境（mediakit-cli），这个能力不随安装包分发',
+      }
     }
     const file = path.resolve(String(sourcePath || ''))
     if (!file || !fs.existsSync(file)) return { ok: false, error: '文件不存在（可能已被移动或删除）' }
     if (!MEDIA_EXT.test(file)) return { ok: false, error: '只支持 mp4 / ts / flv / mkv / mov 等常见视频文件' }
     const info = targetInfo(target)
     if (!info) return { ok: false, error: '补齐目标只支持 1080P / 4K' }
-    // 同一个文件 + 同一个目标已经在排队 / 处理中，不重复提交
     for (const job of this.jobs.values()) {
-      if (
-        job.sourcePath === file &&
-        job.target === info.key &&
-        (job.status === 'queued' || job.status === 'running')
-      ) {
+      if (job.sourcePath === file && job.target === info.key && (job.status === 'queued' || job.status === 'running')) {
         return { ok: true, id: job.id, duplicated: true }
       }
     }
 
-    const probed = this.probeFile(file)
+    const probed = await this.probeFile(file)
     if (!probed.ok) return { ok: false, error: probed.error }
 
-    const plan = planEnhance({ width: probed.width, height: probed.height, target: info.key })
+    const plan = planEnhance({
+      width: probed.width,
+      height: probed.height,
+      duration: probed.duration,
+      size: probed.size,
+      target: info.key,
+    })
     if (!plan.ok) return { ok: false, error: plan.error }
 
     const id = `enh-${Date.now()}-${++this.counter}`
     const job = {
       id,
       status: plan.skip ? 'skipped' : 'queued',
+      stage: '',
       percent: plan.skip ? 100 : 0,
       title: String(title || path.basename(file)).slice(0, 120),
       platform: String(platform || '').slice(0, 40),
       target: info.key,
       label: info.label,
       sourcePath: file,
-      outputPath: '',
+      outputPath: plan.skip ? '' : outputPathFor(file, info.label),
+      width: plan.skip ? probed.width : plan.width || probed.width,
+      height: plan.skip ? probed.height : plan.height || probed.height,
       sourceWidth: probed.width,
       sourceHeight: probed.height,
-      width: probed.width,
-      height: probed.height,
       duration: probed.duration,
-      hasAudio: probed.hasAudio,
-      filter: plan.filter,
       error: '',
       note: plan.skip ? plan.reason : '',
       at: Date.now(),
+      startedAt: 0,
       finishedAt: plan.skip ? Date.now() : 0,
+      estimateMs: Math.max(60000, Math.round(probed.duration * info.estimateFactor * 1000)),
       cancelled: false,
       child: null,
     }
-    job.width = plan.skip ? probed.width : plan.width || probed.width
-    job.height = plan.skip ? probed.height : plan.height || probed.height
-    if (!plan.skip) job.outputPath = outputPathFor(file, info.label)
 
     this.jobs.set(id, job)
     this.trim()
     this.emit(job)
-    if (!plan.skip) {
+    if (plan.skip) {
+      this.log?.(`[画质补齐] 跳过 ${path.basename(file)}：${plan.reason}`)
+    } else {
       this.queue.push(job)
       this.pump()
-    } else {
-      this.log?.(`[画质补齐] 跳过 ${path.basename(file)}：${plan.reason}`)
     }
     return { ok: true, id, skipped: Boolean(plan.skip), note: job.note, outputPath: job.outputPath }
   }
@@ -404,104 +520,152 @@ class Enhancer {
     const job = this.queue.shift()
     if (!job) return
     this.current = job
-    this.run(job).catch((error) => {
-      job.status = 'failed'
-      job.error = String(error?.message || error).slice(0, 200)
-      job.finishedAt = Date.now()
-      this.emit(job)
-      this.log?.(`[画质补齐] 失败：${error?.stack || error}`)
-    }).finally(() => {
-      this.current = null
-      this.pump()
-    })
-  }
-
-  run(job) {
-    const detected = this.detect()
-    if (!detected.available) {
-      job.status = 'failed'
-      job.error = '没有找到 ffmpeg'
-      job.finishedAt = Date.now()
-      this.emit(job)
-      return Promise.resolve()
-    }
-    const args = buildEnhanceArgs({
-      input: job.sourcePath,
-      output: job.outputPath,
-      filter: job.filter,
-      target: job.target,
-      hasAudio: job.hasAudio,
-    })
-    job.status = 'running'
-    job.percent = 1
-    job.startedAt = Date.now()
-    this.emit(job)
-    this.log?.(`[画质补齐] 开始：${path.basename(job.sourcePath)} → ${job.label}`)
-
-    return new Promise((resolve) => {
-      let stderr = ''
-      let lastEmit = 0
-      const child = spawn(detected.path, args, { windowsHide: true })
-      job.child = child
-      child.stderr.on('data', (chunk) => {
-        const text = String(chunk)
-        stderr = (stderr + text).slice(-MAX_STDERR)
-        const seconds = parseProgressTime(text)
-        if (seconds > 0 && job.duration > 0) {
-          const percent = Math.max(1, Math.min(99, Math.round((seconds / job.duration) * 100)))
-          if (percent > job.percent) job.percent = percent
-        }
-        const now = Date.now()
-        if (now - lastEmit > 600) {
-          lastEmit = now
-          this.emit(job)
-        }
-      })
-      child.on('error', (error) => {
+    this.run(job)
+      .catch((error) => {
         job.status = 'failed'
         job.error = String(error?.message || error).slice(0, 200)
+        job.stage = ''
         job.finishedAt = Date.now()
         this.emit(job)
-        resolve()
+        this.log?.(`[画质补齐] 失败：${error?.stack || error}`)
       })
-      child.on('close', (code) => {
-        job.child = null
-        if (job.cancelled) {
-          job.status = 'cancelled'
-          job.percent = 0
-          job.note = '已取消，临时文件已清理'
-          job.finishedAt = Date.now()
-          try {
-            fs.rmSync(job.outputPath, { force: true })
-          } catch {
-            /* 忽略 */
-          }
-          this.emit(job)
-          resolve()
-          return
-        }
-        const saved = job.outputPath && fs.existsSync(job.outputPath) ? fs.statSync(job.outputPath).size : 0
-        if (code === 0 && saved > 0) {
-          job.status = 'done'
-          job.percent = 100
-          job.note = ''
-          job.finishedAt = Date.now()
-          this.log?.(`[画质补齐] 完成：${job.outputPath}（${(saved / 1024 / 1024).toFixed(1)} MB）`)
-        } else {
-          job.status = 'failed'
-          job.error = this.errorLine(stderr) || `ffmpeg 退出码 ${code}`
-          job.finishedAt = Date.now()
-          this.log?.(`[画质补齐] 失败：${job.error}`)
-          try {
-            if (saved && saved > 0) fs.rmSync(job.outputPath, { force: true })
-          } catch {
-            /* 忽略 */
-          }
-        }
-        this.emit(job)
-        resolve()
+      .finally(() => {
+        this.current = null
+        this.pump()
       })
+  }
+
+  setStage(job, stage, percent) {
+    job.stage = stage
+    if (typeof percent === 'number') job.percent = Math.max(job.percent || 0, Math.min(99, Math.round(percent)))
+    this.emit(job)
+  }
+
+  async run(job) {
+    const info = targetInfo(job.target) || TARGETS['1080p']
+    job.status = 'running'
+    job.startedAt = Date.now()
+    job.percent = 2
+    this.setStage(job, '提交云端任务', 5)
+    this.log?.(`[画质补齐] 开始：${path.basename(job.sourcePath)} → ${job.label}（云端 AI 超分）`)
+
+    const token = `csp-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
+    const submit = await this.call(buildEnhanceArgs({ input: job.sourcePath, target: job.target, token }), {
+      timeout: 300000,
     })
+    if (job.cancelled) return this.finishCancelled(job)
+    if (!submit.ok) return this.finishFailed(job, submit.error)
+    const taskId = String(submit.payload?.task_id || '')
+    if (!taskId) return this.finishFailed(job, '云端没有返回任务号')
+
+    this.setStage(job, '云端排队 / 处理中', 8)
+    const result = await this.waitTask(taskId, {
+      onTick: (payload, elapsed) => {
+        if (job.cancelled) return
+        const ratio = Math.min(1, elapsed / job.estimateMs)
+        job.stage = taskStatus(payload) === 'queued' ? '云端排队中' : '云端 AI 超分处理中'
+        job.percent = Math.min(90, Math.round(8 + ratio * 82))
+        this.emit(job)
+      },
+    })
+    if (job.cancelled) return this.finishCancelled(job)
+    if (!result.ok) return this.finishFailed(job, result.error)
+
+    const url = taskVideoUrl(result.payload)
+    if (!url) return this.finishFailed(job, '云端完成但没有返回成片地址')
+
+    this.setStage(job, '下载成片', 90)
+    const saved = await this.download(url, job.outputPath, job)
+    if (job.cancelled) return this.finishCancelled(job)
+    if (!saved.ok) return this.finishFailed(job, saved.error)
+
+    job.status = 'done'
+    job.stage = ''
+    job.percent = 100
+    job.note = ''
+    job.finishedAt = Date.now()
+    this.emit(job)
+    this.log?.(`[画质补齐] 完成：${job.outputPath}（${(saved.bytes / 1024 / 1024).toFixed(1)} MB）`)
+    try {
+      this.onDone?.(this.serialize(job))
+    } catch (error) {
+      this.log?.(`[画质补齐] 记录成片失败：${error?.message || error}`)
+    }
+  }
+
+  async download(url, outputPath, job) {
+    const temp = `${outputPath}.part`
+    try {
+      const response = await fetch(url)
+      if (!response.ok || !response.body) return { ok: false, error: `下载成片失败：HTTP ${response.status}` }
+      const total = Number(response.headers.get('content-length') || 0)
+      const { Readable } = require('node:stream')
+      const fsPromises = require('node:stream/promises')
+      const handle = fs.createWriteStream(temp)
+      let received = 0
+      const reader = Readable.fromWeb(response.body)
+      reader.on('data', (chunk) => {
+        received += chunk.length
+        if (total) {
+          job.percent = Math.min(99, Math.round(90 + (received / total) * 9))
+          job.stage = `下载成片 ${Math.round((received / total) * 100)}%`
+        }
+        if (Date.now() - (job.lastEmit || 0) > 500) {
+          job.lastEmit = Date.now()
+          this.emit(job)
+        }
+      })
+      await fsPromises.pipeline(reader, handle)
+      // 等文件句柄真正关掉再改名 / 交给后续删除，否则 Windows 上会出现「刚写完的成片删不掉」
+      if (!handle.closed) {
+        await new Promise((resolve) => {
+          handle.once('close', resolve)
+          setTimeout(resolve, 2000)
+        })
+      }
+      if (job.cancelled) {
+        fs.rmSync(temp, { force: true })
+        return { ok: false, error: '已取消' }
+      }
+      const size = fs.statSync(temp).size
+      if (!size) {
+        fs.rmSync(temp, { force: true })
+        return { ok: false, error: '成片是空文件' }
+      }
+      fs.renameSync(temp, outputPath)
+      return { ok: true, bytes: size }
+    } catch (error) {
+      try {
+        fs.rmSync(temp, { force: true })
+      } catch {
+        /* 忽略 */
+      }
+      return { ok: false, error: String(error?.message || error).slice(0, 200) }
+    }
+  }
+
+  finishCancelled(job) {
+    job.status = 'cancelled'
+    job.stage = ''
+    job.percent = 0
+    job.note = '已取消（云端任务可能仍在跑，成片不会再下载）'
+    job.finishedAt = Date.now()
+    try {
+      if (job.outputPath) fs.rmSync(job.outputPath, { force: true })
+      if (job.outputPath) fs.rmSync(`${job.outputPath}.part`, { force: true })
+    } catch {
+      /* 忽略 */
+    }
+    this.emit(job)
+  }
+
+  finishFailed(job, message) {
+    job.status = 'failed'
+    job.stage = ''
+    job.error = String(message || '未知原因').slice(0, 200)
+    job.finishedAt = Date.now()
+    this.emit(job)
+    this.log?.(`[画质补齐] 失败：${job.error}`)
   }
 
   errorLine(stderr) {
@@ -509,7 +673,7 @@ class Enhancer {
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean)
-    const hit = [...lines].reverse().find((line) => /error|invalid|failed|no such|denied/i.test(line))
+    const hit = [...lines].reverse().find((line) => /error|invalid|failed|no such|denied|not found/i.test(line))
     return String(hit || lines[lines.length - 1] || '').slice(0, 200)
   }
 
@@ -525,11 +689,6 @@ class Enhancer {
     }
     if (job.status !== 'running') return false
     job.cancelled = true
-    try {
-      job.child?.kill()
-    } catch {
-      /* 忽略 */
-    }
     return true
   }
 
@@ -542,38 +701,34 @@ class Enhancer {
   }
 
   trim(limit = 30) {
-    const finished = [...this.jobs.values()].filter(
-      (job) => job.status !== 'running' && job.status !== 'queued',
-    )
+    const finished = [...this.jobs.values()].filter((job) => job.status !== 'running' && job.status !== 'queued')
     if (finished.length <= limit) return
     for (const job of finished.slice(0, finished.length - limit)) this.jobs.delete(job.id)
   }
 
   dispose() {
     for (const job of this.jobs.values()) {
-      if (job.status === 'running') {
-        job.cancelled = true
-        try {
-          job.child?.kill()
-        } catch {
-          /* 忽略 */
-        }
-      }
+      if (job.status === 'running') job.cancelled = true
     }
   }
 }
 
 module.exports = {
   TARGETS,
+  LIMITS,
   MEDIA_EXT,
   normalizeTarget,
   targetInfo,
+  parseCliJson,
   parseProbe,
   planEnhance,
   buildEnhanceArgs,
-  parseProgressTime,
-  ffmpegCandidates,
-  detectFfmpeg,
+  taskStatus,
+  taskVideoUrl,
+  taskError,
+  cliCandidates,
+  detectCli,
   outputPathFor,
+  elapsedText,
   Enhancer,
 }

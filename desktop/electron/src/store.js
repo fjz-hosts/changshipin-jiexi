@@ -240,6 +240,8 @@ function normalizeDownloadRecord(raw, kind = 'short') {
     savedPath: cleanText(raw.savedPath, 1000),
     error: cleanText(raw.error, 200),
     existed: Boolean(raw.existed),
+    // 画质补齐自己写出来的成片：不在下载目录里也允许删（路径是我们定的，不是外部来源）
+    own: Boolean(raw.own),
     at: Number(raw.at) || Date.now(),
   }
   if (kind === 'music') {

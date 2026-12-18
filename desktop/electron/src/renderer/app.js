@@ -2581,6 +2581,7 @@
       savedPath: item.savedPath || '',
       error: item.error || '',
       existed: Boolean(item.existed),
+      own: Boolean(item.own),
       at: item.at || Date.now(),
     }
   }
@@ -2599,7 +2600,8 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 画质补齐（本机 ffmpeg：360P / 720P → 1080P / 4K，原片保留）
+  // 画质补齐（云端 AI 超分：360P / 720P → 1080P / 4K，原片保留）
+  // 调用本机已有的 mediakit-cli 与它自己的云端凭证，不含本地插值放大
   // ---------------------------------------------------------------------------
 
   function enhanceLabel(target) {
@@ -2628,7 +2630,7 @@
     const label = enhanceLabel(target)
     let text = ''
     if (info?.note) text = info.note
-    if (label) text = `${text ? `${text}；` : ''}本次补到 ${label}，原片保留`
+    if (label) text = `${text ? `${text}；` : ''}本次由云端 AI 超分补到 ${label}，原片保留`
     else if (target === '' && info?.native === '4k') text = `${text ? `${text}；` : ''}原生够清时不用补齐`
     box.textContent = text
     box.hidden = !text
@@ -2642,32 +2644,65 @@
     box.classList.toggle('warn', Boolean(info) && !ready)
     box.classList.toggle('ok', ready)
     const pick = $('#short-enhance-pick')
-    if (pick) pick.textContent = ready ? '更换 ffmpeg' : '选择 ffmpeg.exe'
+    if (pick) pick.textContent = ready ? '更换程序' : '指定 mediakit-cli'
     if (!info) {
-      box.textContent = '正在检测本机 ffmpeg…'
+      box.textContent = '正在检测本机云端画质环境…'
       return
     }
     if (ready) {
-      // 版本串很长（ffmpeg version 2025-09-04-git-xxx-full_build…），只留版本号 / 日期
       const raw = String(info.version || '')
-      const version = (raw.match(/\d+(?:\.\d+)+/) || raw.match(/\d{4}-\d{2}-\d{2}/) || [])[0] || ''
-      // 安装包自带的那份放在 resources\ffmpeg 下，标出来用户就不用再到处找
-      const bundled = /[\\/]resources[\\/]ffmpeg[\\/]/i.test(String(info.path || '')) || /essentials_build/i.test(raw)
-      box.textContent = `ffmpeg 已就绪${bundled ? '（安装包自带）' : ''}${version ? ` · ${version}` : ''}`
+      const version = (raw.match(/\d+(?:\.\d+)+/) || [])[0] || ''
+      box.textContent = `云端画质增强已就绪${version ? ` · mediakit-cli ${version}` : ''}`
       return
     }
-    box.textContent = info.note || '没有找到自带 ffmpeg：可点下面的按钮指定 ffmpeg.exe（安装包自带一份，正常安装无需手动选）'
+    box.textContent =
+      info.note ||
+      '未检测到云端画质环境：这个能力要用本机的 mediakit-cli（豆包工作环境自带），不随安装包分发；没有它就不做补齐，也不会用本地放大糊弄'
   }
 
   function enhanceTaskStateText(task) {
     const label = task.label || enhanceLabel(task.target) || '清晰度'
-    if (task.status === 'running') return `${label} ${Number(task.percent) || 0}%`
+    if (task.status === 'running') {
+      // 云端没有逐帧进度，这里给「阶段 + 已等时长」，别拿假百分比骗人
+      const stage = String(task.stage || '云端处理中')
+      const waited = Number(task.elapsed) > 0 ? ` · 已等 ${enhanceElapsed(task.elapsed)}` : ''
+      return `${label} ${stage}${waited}`
+    }
     if (task.status === 'queued') return `等待 ${label}`
     if (task.status === 'done') return `已生成 ${label}`
     if (task.status === 'skipped') return `已是 ${label}`
     if (task.status === 'failed') return `失败：${task.error || '未知原因'}`
     if (task.status === 'cancelled') return '已取消'
     return label
+  }
+
+  function enhanceElapsed(seconds) {
+    const total = Math.max(0, Math.round(Number(seconds) || 0))
+    const m = Math.floor(total / 60)
+    const s = total % 60
+    return m ? `${m} 分 ${String(s).padStart(2, '0')} 秒` : `${s} 秒`
+  }
+
+  // 成片要能像普通下载一样管理：写进下载队列 + 落盘，× 就能连记录带文件一起删
+  function adoptEnhanceOutput(task) {
+    if (!task?.outputPath) return
+    const id = String(task.id || '')
+    if (!id) return
+    const entry = {
+      id,
+      title: `${task.title || '视频'}（${task.label || enhanceLabel(task.target) || '高清'}）`,
+      platform: task.platform || '短视频',
+      status: 'done',
+      percent: 100,
+      savedPath: task.outputPath,
+      own: true,
+      at: task.finishedAt || Date.now(),
+    }
+    const index = state.shortQueue.findIndex((item) => shortQueueItemId(item) === id)
+    if (index >= 0) state.shortQueue[index] = { ...state.shortQueue[index], ...entry }
+    else state.shortQueue.unshift(entry)
+    renderShortQueue()
+    saveShortDownloadRecord(entry)
   }
 
   function renderEnhanceTasks() {
@@ -2708,6 +2743,7 @@
     else tasks.unshift(update)
     renderEnhanceTasks()
     if (update.status === 'done' && previous?.status !== 'done') {
+      adoptEnhanceOutput(update)
       toast(`已补齐 ${update.label || ''}：${update.title || ''}`, 'ok', 5200)
     }
     if (update.status === 'failed' && previous?.status !== 'failed') {
@@ -2745,7 +2781,7 @@
     }
     if (result?.cancelled) return
     await refreshEnhanceStatus()
-    if (result?.ok) toast('ffmpeg 已就绪，可以开始补齐清晰度了', 'ok', 4600)
+    if (result?.ok) toast('mediakit-cli 可用，可以开始补齐清晰度了', 'ok', 4600)
     else if (result?.error) toast(result.error, 'error', 7000)
   }
 
@@ -2762,7 +2798,14 @@
     }
     if (!state.enhance) await refreshEnhanceStatus()
     if (!state.enhance?.available) {
-      toast('本机还没有 ffmpeg：先在右侧「画质补齐」里点「选择 ffmpeg.exe」', 'warn', 7000)
+      toast(
+        '未检测到云端画质环境（mediakit-cli）：补齐只走云端 AI 超分，本机没有它就不补，也不会用本地放大凑数',
+        'warn',
+        9000,
+      )
+      return null
+    }
+    if (key === '4K' && !window.confirm('4K 要云端逐帧重绘，耗时很长（10 分钟以内的视频通常要 10～40 分钟，期间电脑可以干别的）。\n\n现在开始吗？')) {
       return null
     }
     let result = null
@@ -6013,8 +6056,10 @@
     renderShortQueue,
     renderShortResult,
     refreshEnhanceStatus,
+    removeShortDownloadRecord,
     renderEnhanceTasks,
     renderEnhanceStatus,
+    startEnhanceForFile,
     openChangelog,
     maybeShowWhatsNew,
     showError,

@@ -1433,7 +1433,7 @@ async function makeQrDataUrl(target) {
 // ---------------------------------------------------------------------------
 // 下载记录删除：只允许删下载目录里的文件，删完顺手把空的「剧名」文件夹清掉
 // ---------------------------------------------------------------------------
-const { removeFileInRoot } = require('./downloadfiles')
+const { removeFileInRoot, removeOwnedMediaFile } = require('./downloadfiles')
 
 // 「已下载完成」才算可以被清空的记录；下载中的记录不能删（文件还没落盘）
 function isFinishedDownload(item) {
@@ -2279,19 +2279,19 @@ function registerIpc() {
   ipcMain.handle('enhance:pick', async () => {
     if (!enhancer) return { ok: false, error: '补齐模块还没准备好' }
     const picked = await dialog.showOpenDialog(mainWindow, {
-      title: '选择 ffmpeg.exe',
+      title: '选择 mediakit-cli.exe',
       properties: ['openFile'],
       filters: [
-        { name: 'ffmpeg', extensions: ['exe'] },
+        { name: 'mediakit-cli', extensions: ['exe'] },
         { name: '所有文件', extensions: ['*'] },
       ],
     })
     if (picked.canceled || !picked.filePaths?.length) {
       return { ok: false, cancelled: true, ...enhancer.status() }
     }
-    const result = enhancer.useFfmpeg(picked.filePaths[0])
+    const result = enhancer.useCli(picked.filePaths[0])
     if (!result.ok) return { ok: false, error: result.error, ...enhancer.status({ refresh: true }) }
-    log(`[画质补齐] 已指定 ffmpeg：${result.path}`)
+    log(`[画质补齐] 已指定 mediakit-cli：${result.path}`)
     return { ok: true, ...enhancer.status({ refresh: true }) }
   })
 
@@ -2299,9 +2299,9 @@ function registerIpc() {
     enhancer?.probeFile(String(file || '')) || { ok: false, error: '补齐模块还没准备好' },
   )
 
-  ipcMain.handle('enhance:start', (_event, payload = {}) => {
+  ipcMain.handle('enhance:start', async (_event, payload = {}) => {
     if (!enhancer) return { ok: false, error: '补齐模块还没准备好' }
-    const result = enhancer.start({
+    const result = await enhancer.start({
       sourcePath: String(payload.path || ''),
       target: String(payload.target || ''),
       title: String(payload.title || ''),
@@ -2337,7 +2337,10 @@ function registerIpc() {
     const record = (store.snapshot().shortDownloads || []).find((item) => item.id === target)
     if (!record) return { ok: false, error: '下载记录不存在', records: store.snapshot().shortDownloads }
     if (record.savedPath) {
-      const result = removeFileInRoot(record.savedPath, downloader?.folder || '')
+      // 画质补齐自己写出的成片可以不在下载目录里（原片存在别处），用专属删除避免记录删不掉
+      const result = record.own
+        ? removeOwnedMediaFile(record.savedPath)
+        : removeFileInRoot(record.savedPath, downloader?.folder || '')
       if (result.error) return { ok: false, error: result.error, records: store.snapshot().shortDownloads }
       const records = store.removeShortDownload(record.id)
       log(`[短视频下载] 删除记录${result.removed ? '和文件' : '（文件已不在）'}：${record.savedPath}`)
@@ -2353,7 +2356,9 @@ function registerIpc() {
     const failed = []
     for (const record of targets) {
       if (!record.savedPath) continue
-      const result = removeFileInRoot(record.savedPath, downloader?.folder || '')
+      const result = record.own
+        ? removeOwnedMediaFile(record.savedPath)
+        : removeFileInRoot(record.savedPath, downloader?.folder || '')
       if (result.error) failed.push({ id: record.id, error: result.error })
       else if (result.removed) removedFiles += 1
     }
@@ -2723,13 +2728,27 @@ app.whenReady().then(async () => {
     proxify: (url, job) => proxy.resourceUrl(url, job.referer || '', job.cookie || ''),
   })
 
-  // 清晰度补齐：本机 ffmpeg 把 360P / 720P 的成片补到 1080P / 4K
+  // 画质补齐：调用本机 mediakit-cli 的云端 AI 超分，把 360P / 720P 的成片补到 1080P / 4K
   enhancer = new Enhancer({
     store,
     log,
-    resourcesPath: process.resourcesPath,
     appPath: path.join(__dirname, '..'),
     onState: (state) => sendCommand('enhance:state', state),
+    // 成片写成正式下载记录：下载队列里能看到，× 可以连记录带文件一起删
+    onDone: (job) => {
+      if (!job?.outputPath) return
+      store.saveShortDownload({
+        id: job.id,
+        title: `${job.title || path.basename(job.outputPath)}（${job.label}）`,
+        platform: job.platform || '短视频',
+        status: 'done',
+        percent: 100,
+        savedPath: job.outputPath,
+        url: '',
+        own: true,
+        at: Date.now(),
+      })
+    },
   })
 
   // 音乐单独一个文件夹：<下载根目录>/音乐/<平台>/歌曲 - 歌手.mp3|flac
