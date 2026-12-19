@@ -441,7 +441,7 @@ class Store {
       localProgress: {},
       downloadTasks: [],
       library: { roots: [], recent: [] },
-      // 画质补齐用的 ffmpeg 路径（留空时按 环境变量 / 安装包 / PATH / 常见目录 自动找）
+      // 画质补齐用的 mediakit-cli 路径（留空时自动去豆包工作目录 / 安装目录 / PATH 找）
       enhanceFfmpeg: '',
       // 上次启动时弹过更新日志的版本号（每次升级后第一次进入会弹一次，只弹一次）
       lastSeenVersion: '',

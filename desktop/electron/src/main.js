@@ -2272,17 +2272,34 @@ function registerIpc() {
   })
 
   // -------------------------------------------------------------------------
-  // 清晰度补齐（下载完成后本地把 360P / 720P 补到 1080P / 4K）
+  // 清晰度补齐（下载完成后交给豆包工作自带的 mediakit-cli 做云端 AI 超分）
   // -------------------------------------------------------------------------
-  ipcMain.handle('enhance:status', () => enhancer?.status() || { available: false, tasks: [], note: '补齐模块还没准备好' })
+  ipcMain.handle(
+    'enhance:status',
+    (_event, options = {}) =>
+      enhancer?.status({ refresh: Boolean(options?.refresh) }) || {
+        cloud: true,
+        available: false,
+        tasks: [],
+        note: '补齐模块还没准备好',
+      },
+  )
 
   ipcMain.handle('enhance:pick', async () => {
     if (!enhancer) return { ok: false, error: '补齐模块还没准备好' }
+    let startDir = ''
+    try {
+      startDir = enhancer.pickStartDir?.() || ''
+    } catch {
+      startDir = ''
+    }
     const picked = await dialog.showOpenDialog(mainWindow, {
-      title: '选择 mediakit-cli.exe',
+      title: '选择豆包工作里的 mediakit-cli.exe（画质增强程序）',
+      buttonLabel: '使用这个程序',
+      defaultPath: startDir || undefined,
       properties: ['openFile'],
       filters: [
-        { name: 'mediakit-cli', extensions: ['exe'] },
+        { name: 'mediakit-cli.exe（豆包工作的画质增强程序）', extensions: ['exe'] },
         { name: '所有文件', extensions: ['*'] },
       ],
     })
@@ -2291,7 +2308,6 @@ function registerIpc() {
     }
     const result = enhancer.useCli(picked.filePaths[0])
     if (!result.ok) return { ok: false, error: result.error, ...enhancer.status({ refresh: true }) }
-    log(`[画质补齐] 已指定 mediakit-cli：${result.path}`)
     return { ok: true, ...enhancer.status({ refresh: true }) }
   })
 

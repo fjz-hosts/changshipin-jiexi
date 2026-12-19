@@ -190,7 +190,116 @@ function taskError(payload) {
   return ''
 }
 
-// mediakit-cli 的候选位置：环境变量 → 用户指定 → 安装目录 → PATH → 豆包工作环境的沙箱目录
+// 豆包工作（Doubao）目录里找 mediakit-cli.exe：
+// 默认位置是 %LOCALAPPDATA%\Doubao\User Data\<配置>\sandbox_envs_dir\envs\<uuid>\override_dlcs\mediakit-cli.exe，
+// 新版还会在 sandbox_envs_dir\.prepared_packages\... 里预留一份。这里在 sandbox_envs_dir 内做有界遍历，
+// 不依赖固定 UUID / 固定层级；多个配置目录、多份副本都收进来（按修改时间从新到旧试）。
+function discoverDoubaoClis(env = process.env) {
+  const local = String(env.LOCALAPPDATA || '')
+  if (!local) return []
+  const found = []
+  const seen = new Set()
+  const add = (file) => {
+    const key = file.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    try {
+      const stat = fs.statSync(file)
+      if (stat.isFile()) found.push({ path: file, mtime: stat.mtimeMs })
+    } catch {
+      /* 目录/文件在扫描期间消失就忽略 */
+    }
+  }
+  const walk = (dir, depth) => {
+    let entries
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name)
+      if (entry.isFile()) {
+        if (entry.name.toLowerCase() === 'mediakit-cli.exe') add(full)
+      } else if (entry.isDirectory() && depth > 0) {
+        const lower = entry.name.toLowerCase()
+        if (lower === 'cache' || lower === 'code cache' || lower === 'gpucache' || lower === 'logs') continue
+        walk(full, depth - 1)
+      }
+    }
+  }
+  let roots = []
+  try {
+    for (const entry of fs.readdirSync(local, { withFileTypes: true })) {
+      if (entry.isDirectory() && /doubao/i.test(entry.name)) roots.push(path.join(local, entry.name))
+    }
+  } catch {
+    roots = []
+  }
+  for (const root of roots) {
+    const direct = path.join(root, 'sandbox_envs_dir')
+    if (fs.existsSync(direct)) walk(direct, 4)
+    const userData = path.join(root, 'User Data')
+    let profiles = []
+    try {
+      profiles = fs
+        .readdirSync(userData, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => path.join(userData, entry.name))
+    } catch {
+      profiles = []
+    }
+    for (const profile of profiles) {
+      const sandbox = path.join(profile, 'sandbox_envs_dir')
+      if (fs.existsSync(sandbox)) walk(sandbox, 4)
+    }
+  }
+  return found.sort((a, b) => b.mtime - a.mtime).map((item) => item.path)
+}
+
+// 界面上给普通用户看的寻找提示（不是真路径，<编号> 是豆包工作生成的随机目录名）
+function searchHintPath(env = process.env) {
+  const local = String(env.LOCALAPPDATA || '')
+  const base = local
+    ? path.join(local, 'Doubao', 'User Data', 'Default', 'sandbox_envs_dir', 'envs')
+    : '%LOCALAPPDATA%\\Doubao\\User Data\\Default\\sandbox_envs_dir\\envs'
+  return path.join(base, '<编号>', 'override_dlcs', 'mediakit-cli.exe')
+}
+
+function doubaoRootExists(env = process.env) {
+  const local = String(env.LOCALAPPDATA || '')
+  if (!local) return false
+  try {
+    return fs
+      .readdirSync(local, { withFileTypes: true })
+      .some((entry) => entry.isDirectory() && /doubao/i.test(entry.name))
+  } catch {
+    return false
+  }
+}
+
+// 手动指定时，文件选择框默认打开到已经看到的 mediakit-cli.exe 所在文件夹；
+// 一台机器都没找到就打开豆包工作的 sandbox 目录（或配置目录），别让用户自己翻 AppData。
+function cliPickStartDir({ env = process.env } = {}) {
+  for (const candidate of cliCandidates({ env })) {
+    if (!path.isAbsolute(candidate)) continue
+    try {
+      if (fs.existsSync(candidate)) return path.dirname(candidate)
+    } catch {
+      /* 忽略 */
+    }
+  }
+  const local = String(env.LOCALAPPDATA || '')
+  if (local) {
+    const envRoot = path.join(local, 'Doubao', 'User Data', 'Default', 'sandbox_envs_dir', 'envs')
+    if (fs.existsSync(envRoot)) return envRoot
+    const userData = path.join(local, 'Doubao', 'User Data', 'Default')
+    if (fs.existsSync(userData)) return userData
+  }
+  return ''
+}
+
+// mediakit-cli 的候选位置：环境变量 → 用户指定 → 安装目录 → PATH → 豆包工作的沙箱目录
 function cliCandidates({ env = process.env, appPath = '', extraPath = '' } = {}) {
   const list = []
   const push = (value) => {
@@ -207,18 +316,7 @@ function cliCandidates({ env = process.env, appPath = '', extraPath = '' } = {})
   for (const dir of pathValue.split(path.delimiter)) {
     if (dir) push(path.join(dir, 'mediakit-cli.exe'))
   }
-  const local = String(env.LOCALAPPDATA || '')
-  if (local) {
-    // 豆包工作环境的默认位置：...\sandbox_envs_dir\envs\<uuid>\override_dlcs\mediakit-cli.exe
-    const envRoot = path.join(local, 'Doubao', 'User Data', 'Default', 'sandbox_envs_dir', 'envs')
-    try {
-      for (const name of fs.readdirSync(envRoot)) {
-        push(path.join(envRoot, name, 'override_dlcs', 'mediakit-cli.exe'))
-      }
-    } catch {
-      /* 没装豆包工作环境时忽略 */
-    }
-  }
+  for (const file of discoverDoubaoClis(env)) push(file)
   push('mediakit-cli')
   const seen = new Set()
   return list.filter((item) => {
@@ -262,26 +360,83 @@ function runCli(exe, args, { timeout = 120000 } = {}) {
   })
 }
 
+// 检查单个候选程序：是不是 mediakit-cli、doctor 是否显示云端就绪
+function inspectCli(candidate) {
+  const version = spawnSync(candidate, ['--version'], { encoding: 'utf8', timeout: 15000, windowsHide: true })
+  const versionText = `${version.stdout || ''}${version.stderr || ''}`.trim()
+  if (version.error || version.status !== 0) {
+    return {
+      ok: false,
+      reason: 'version_failed',
+      detail: String(version.error?.message || versionText || `退出码 ${version.status}`).slice(0, 160),
+    }
+  }
+  if (!/mediakit-cli/i.test(versionText)) {
+    return { ok: false, reason: 'not_cli', detail: versionText.split(/\r?\n/)[0].slice(0, 120) }
+  }
+  const doctor = spawnSync(candidate, ['doctor'], { encoding: 'utf8', timeout: 20000, windowsHide: true })
+  const payload = parseCliJson(`${doctor.stdout || ''}`)
+  if (!payload) {
+    return {
+      ok: false,
+      reason: 'doctor_failed',
+      detail: String(doctor.error?.message || doctor.stderr || `退出码 ${doctor.status}`).slice(0, 160),
+    }
+  }
+  if (payload.cloud_ready !== true) {
+    return { ok: false, reason: 'cloud_not_ready', detail: `cloud_ready=${String(payload.cloud_ready)}` }
+  }
+  return {
+    ok: true,
+    path: candidate,
+    version: versionText.split(/\r?\n/)[0].trim(),
+    endpoint: String(payload.endpoint || ''),
+  }
+}
+
+function cliFailMessage(reason, detail) {
+  if (reason === 'not_cli') return `选中的不是 mediakit-cli（它返回的是「${detail || '其它程序'}」）。请选豆包工作里的 mediakit-cli.exe`
+  if (reason === 'version_failed') return `这个程序运行不起来：${detail || '无法执行'}`
+  if (reason === 'cloud_not_ready') {
+    return '找到了 mediakit-cli，但它显示云端环境还没就绪。先在豆包工作里登录一次，再回来点【重新检测】'
+  }
+  if (reason === 'doctor_failed') return `mediakit-cli 能运行，但检查云端环境失败：${detail || 'doctor 没有返回结果'}`
+  return '这个程序用不了：不是 mediakit-cli，或者本机没有配置好云端凭证'
+}
+
 function detectCli({ env = process.env, appPath = '', extraPath = '' } = {}) {
   const candidates = cliCandidates({ env, appPath, extraPath })
+  const failures = []
   for (const candidate of candidates) {
     const isBare = !path.isAbsolute(candidate) && !candidate.includes('\\') && !candidate.includes('/')
     if (!isBare && !fs.existsSync(candidate)) continue
-    const version = spawnSync(candidate, ['--version'], { encoding: 'utf8', timeout: 15000, windowsHide: true })
-    const versionText = `${version.stdout || ''}${version.stderr || ''}`.trim()
-    if (version.status !== 0 || !/mediakit-cli/i.test(versionText)) continue
-    const doctor = spawnSync(candidate, ['doctor'], { encoding: 'utf8', timeout: 20000, windowsHide: true })
-    const payload = parseCliJson(`${doctor.stdout || ''}`)
-    if (!payload || payload.cloud_ready !== true) continue
-    return {
-      available: true,
-      path: candidate,
-      version: versionText.split(/\r?\n/)[0].trim(),
-      endpoint: String(payload.endpoint || ''),
-      error: '',
+    const checked = inspectCli(candidate)
+    if (checked.ok) {
+      return {
+        available: true,
+        path: checked.path,
+        version: checked.version,
+        endpoint: checked.endpoint,
+        error: '',
+        reason: '',
+        failures,
+      }
     }
+    if (!isBare) failures.push({ path: candidate, reason: checked.reason, detail: checked.detail })
   }
-  return { available: false, path: '', version: '', endpoint: '', error: '没有找到可用的 mediakit-cli' }
+  // 找得到文件但用不了时，把最接近可用的原因带回去，界面能对症提示
+  const rank = { cloud_not_ready: 4, doctor_failed: 3, version_failed: 2, not_cli: 1 }
+  const top = [...failures].sort((a, b) => (rank[b.reason] || 0) - (rank[a.reason] || 0))[0]
+  return {
+    available: false,
+    path: '',
+    version: '',
+    endpoint: '',
+    error: '没有找到可用的 mediakit-cli',
+    reason: top?.reason || '',
+    failedPath: top?.path || '',
+    failures: failures.slice(0, 6),
+  }
 }
 
 // 成片文件名：`名字 1080P.mp4`，重名加 (1)(2)，不覆盖任何已有文件
@@ -317,43 +472,77 @@ class Enhancer {
     this.current = null
     this.counter = 0
     this.detected = null
+    this.detectedAt = 0
+    this.lastLogKey = ''
+    this.lastLogAt = 0
   }
 
+  // 探测不到的结论不做长期缓存：刚升级完 / 豆包工作还没启动时可能一次性失败，
+  // 之后打开「短视频」或点「重新检测」都会重新探测（1.5 秒内重复调用复用上一次结果）。
   detect({ refresh = false } = {}) {
-    if (!refresh && this.detected) return this.detected
+    const now = Date.now()
+    if (!refresh && this.detected && now - this.detectedAt < 1500) return this.detected
     const extraPath = String(this.store?.get?.('enhanceFfmpeg') || '')
+    const started = Date.now()
     this.detected = detectCli({ env: process.env, appPath: this.appPath, extraPath })
-    this.log?.(
-      this.detected.available
-        ? `[画质补齐] 云端增强可用：${this.detected.path}`
-        : '[画质补齐] 没有找到 mediakit-cli，云端增强不可用',
-    )
+    this.detectedAt = Date.now()
+    const detail = (this.detected.failures || [])
+      .map((item) => `${path.basename(item.path)}（${item.reason}${item.detail ? `：${item.detail}` : ''}）`)
+      .slice(0, 3)
+      .join('；')
+    const logKey = this.detected.available ? `ok:${this.detected.path}` : `no:${detail}`
+    if (logKey !== this.lastLogKey || now - this.lastLogAt > 30000) {
+      this.lastLogKey = logKey
+      this.lastLogAt = now
+      this.log?.(
+        this.detected.available
+          ? `[画质补齐] 云端增强可用：${this.detected.path}`
+          : `[画质补齐] 没有找到可用的 mediakit-cli（用时 ${Date.now() - started}ms${detail ? `；${detail}` : ''}）`,
+      )
+    }
     return this.detected
+  }
+
+  pickStartDir() {
+    return cliPickStartDir({ env: process.env })
   }
 
   useCli(file) {
     const exe = String(file || '').trim()
     if (!exe) return { ok: false, error: '没有选择 mediakit-cli.exe' }
     if (!fs.existsSync(exe)) return { ok: false, error: '这个路径下没有找到文件' }
-    const probe = detectCli({ env: { ...process.env, CHANGSPIN_MEDIAKIT: exe }, appPath: '', extraPath: '' })
-    if (!probe.available) {
-      return { ok: false, error: '这个程序用不了：不是 mediakit-cli，或者本机没有配置好云端凭证' }
-    }
+    // 只认用户选中的这一个文件，不能悄悄换成别处找到的 CLI
+    const checked = inspectCli(exe)
+    if (!checked.ok) return { ok: false, error: cliFailMessage(checked.reason, checked.detail) }
+    const probe = { available: true, path: checked.path, version: checked.version, endpoint: checked.endpoint, error: '', reason: '', failures: [] }
     this.store?.saveSettings?.({ enhanceFfmpeg: exe })
     this.detected = probe
+    this.detectedAt = Date.now()
+    this.lastLogKey = ''
+    this.log?.(`[画质补齐] 已指定 mediakit-cli：${probe.path}`)
     return { ok: true, path: probe.path, version: probe.version }
   }
 
   status({ refresh = false } = {}) {
     const detected = this.detect({ refresh })
+    const reason = detected.available ? '' : detected.reason || ''
+    let note = '云端 AI 超分：时长 ≤ 10 分钟，4K 要等比较久'
+    if (!detected.available) {
+      note =
+        reason === 'cloud_not_ready'
+          ? '找到了 mediakit-cli，但豆包工作的云端环境还没就绪（先在豆包工作里登录一次，再点【重新检测】）'
+          : '未检测到画质增强程序（豆包工作自带的 mediakit-cli）'
+    }
     return {
       cloud: true,
       available: Boolean(detected.available),
       path: detected.path || '',
       version: detected.version || '',
-      note: detected.available
-        ? '云端 AI 超分：时长 ≤ 10 分钟，4K 要等比较久'
-        : '没有找到 mediakit-cli（豆包工作环境自带）。这个能力不随安装包分发，需要本机已经配置好云端画质增强环境。',
+      reason,
+      failedPath: detected.failedPath || '',
+      hintPath: searchHintPath(),
+      hasDoubao: doubaoRootExists(),
+      note,
       tasks: this.list(),
     }
   }
@@ -726,6 +915,10 @@ module.exports = {
   taskStatus,
   taskVideoUrl,
   taskError,
+  discoverDoubaoClis,
+  searchHintPath,
+  doubaoRootExists,
+  cliPickStartDir,
   cliCandidates,
   detectCli,
   outputPathFor,

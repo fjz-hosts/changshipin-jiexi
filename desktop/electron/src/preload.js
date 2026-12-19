@@ -63,8 +63,8 @@ contextBridge.exposeInMainWorld('desktop', {
   shortDownloadRecord: (entry) => ipcRenderer.invoke('short:download:record', entry),
   shortDownloadRemove: (id) => ipcRenderer.invoke('short:download:remove', id),
   shortDownloadClear: (scope) => ipcRenderer.invoke('short:download:clear', scope),
-  // 清晰度补齐（本机 ffmpeg）
-  enhanceStatus: () => ipcRenderer.invoke('enhance:status'),
+  // 清晰度补齐（调用本机豆包工作里的 mediakit-cli 做云端 AI 超分）
+  enhanceStatus: (options) => ipcRenderer.invoke('enhance:status', options),
   enhancePick: () => ipcRenderer.invoke('enhance:pick'),
   enhanceProbe: (file) => ipcRenderer.invoke('enhance:probe', file),
   enhanceStart: (payload) => ipcRenderer.invoke('enhance:start', payload),

@@ -137,7 +137,7 @@
     shortWaiters: new Map(),
     shortFinished: new Map(),
     shortHistory: [],
-    // 画质补齐：ffmpeg 状态 + 补齐任务（只存内存，重启后不保留记录）
+    // 画质补齐：豆包工作 mediakit-cli 的状态 + 补齐任务（只存内存，重启后不保留记录）
     enhance: null,
     enhanceTasks: [],
     // ---------------- 登录状态提示 ----------------
@@ -2364,6 +2364,8 @@
       stopPlayback()
       window.MusicUI?.pause()
       updateShortBadge()
+      // 切到短视频时重测一次：用户可能刚打开豆包工作，或刚手动放了程序
+      refreshEnhanceStatus({ refresh: true })
       $('#status-hint').textContent = 'Enter 解析 / 点平台卡片登录 / 右侧队列与历史'
       setStatus('短视频模式 · 支持抖音 / B站 / AcFun / 红果短剧 / 快手')
     } else if (next === 'music') {
@@ -2641,23 +2643,40 @@
     if (!box) return
     const info = state.enhance
     const ready = info?.available === true
+    const waiting = !info
     box.classList.toggle('warn', Boolean(info) && !ready)
     box.classList.toggle('ok', ready)
+    const panel = $('#short-enhance-panel')
+    if (panel) panel.classList.toggle('not-ready', Boolean(info) && !ready)
+    const help = $('#short-enhance-help')
+    const steps = $('#short-enhance-steps')
+    if (help) help.hidden = !(info && !ready)
     const pick = $('#short-enhance-pick')
-    if (pick) pick.textContent = ready ? '更换程序' : '指定 mediakit-cli'
-    if (!info) {
-      box.textContent = '正在检测本机云端画质环境…'
+    if (pick) {
+      pick.textContent = ready ? '更换程序…' : '手动指定程序…'
+      pick.title = ready
+        ? `当前使用的画质增强程序：${info.path || 'mediakit-cli'}`
+        : `选豆包工作里的 mediakit-cli.exe（一般在 ${info?.hintPath || '…\\sandbox_envs_dir\\envs\\<编号>\\override_dlcs\\mediakit-cli.exe'}）`
+    }
+    if (waiting) {
+      box.textContent = '正在检测豆包工作里的画质增强程序…'
+      box.title = ''
       return
     }
     if (ready) {
       const raw = String(info.version || '')
       const version = (raw.match(/\d+(?:\.\d+)+/) || [])[0] || ''
       box.textContent = `云端画质增强已就绪${version ? ` · mediakit-cli ${version}` : ''}`
+      box.title = info.path || ''
       return
     }
-    box.textContent =
-      info.note ||
-      '未检测到云端画质环境：这个能力要用本机的 mediakit-cli（豆包工作环境自带），不随安装包分发；没有它就不做补齐，也不会用本地放大糊弄'
+    box.textContent = info.note || '未检测到画质增强程序（豆包工作自带的 mediakit-cli）'
+    box.title = info.failedPath || ''
+    if (steps) {
+      steps.textContent = info.hasDoubao
+        ? '点下面【手动指定程序…】，文件框会直接打开到它所在的文件夹，选中 mediakit-cli.exe 即可（选一次会记住）；也可以先打开一次豆包工作，再点右上角【重新检测】。'
+        : '这台电脑还没找到豆包工作的目录：先安装并登录一次豆包工作，再回来点右上角【重新检测】。不装也不影响其它功能，只是不能补齐清晰度。'
+    }
   }
 
   function enhanceTaskStateText(task) {
@@ -2752,14 +2771,14 @@
     return true
   }
 
-  async function refreshEnhanceStatus() {
+  async function refreshEnhanceStatus({ refresh = false } = {}) {
     let info = null
     try {
-      info = await window.desktop.enhanceStatus()
+      info = await window.desktop.enhanceStatus({ refresh })
     } catch {
       info = null
     }
-    if (!info) return
+    if (!info) return null
     state.enhance = info
     const remote = Array.isArray(info.tasks) ? info.tasks : []
     const merged = [...remote]
@@ -2770,9 +2789,26 @@
     state.enhanceTasks = merged
     renderEnhanceStatus()
     renderEnhanceTasks()
+    return info
   }
 
-  async function pickFfmpeg() {
+  async function rescanEnhanceCli() {
+    const button = $('#short-enhance-rescan')
+    if (button) {
+      if (button.disabled) return
+      button.disabled = true
+      button.textContent = '检测中…'
+    }
+    const info = await refreshEnhanceStatus({ refresh: true })
+    if (button) {
+      button.disabled = false
+      button.textContent = '重新检测'
+    }
+    if (info?.available) toast('已找到豆包工作的画质增强程序，可以补齐清晰度了', 'ok', 4600)
+    else toast('还没找到：点【手动指定程序…】选 mediakit-cli.exe，或先打开一次豆包工作再试', 'warn', 7500)
+  }
+
+  async function pickEnhanceCli() {
     let result = null
     try {
       result = await window.desktop.enhancePick()
@@ -2781,8 +2817,8 @@
     }
     if (result?.cancelled) return
     await refreshEnhanceStatus()
-    if (result?.ok) toast('mediakit-cli 可用，可以开始补齐清晰度了', 'ok', 4600)
-    else if (result?.error) toast(result.error, 'error', 7000)
+    if (result?.ok) toast('画质增强程序可用，可以开始补齐清晰度了', 'ok', 4600)
+    else if (result?.error) toast(result.error, 'error', 8000)
   }
 
   async function startEnhanceForFile(file, target, title = '') {
@@ -2796,10 +2832,10 @@
       toast('先在「补齐」里选 1080P 或 4K', 'warn')
       return null
     }
-    if (!state.enhance) await refreshEnhanceStatus()
+    if (!state.enhance?.available) await refreshEnhanceStatus({ refresh: true })
     if (!state.enhance?.available) {
       toast(
-        '未检测到云端画质环境（mediakit-cli）：补齐只走云端 AI 超分，本机没有它就不补，也不会用本地放大凑数',
+        '还没找到画质增强程序（豆包工作自带的 mediakit-cli）：在右侧「画质补齐」点【重新检测】或【手动指定程序…】',
         'warn',
         9000,
       )
@@ -3155,15 +3191,16 @@
     processShortQueue()
   }
 
-  // 「下载并补齐」：先把原片下下来，再交给本机 ffmpeg 补到 1080P / 4K
-  function downloadShortWithEnhance() {
+  // 「下载并补齐」：先把原片下下来，再交给豆包工作的 mediakit-cli 做云端 AI 超分
+  async function downloadShortWithEnhance() {
     const target = enhanceTargetFromUi()
     if (!target) {
       toast('先在「补齐」里选 1080P 或 4K', 'warn')
       return
     }
+    if (!state.enhance?.available) await refreshEnhanceStatus({ refresh: true })
     if (!state.enhance?.available) {
-      toast('本机还没有 ffmpeg：先在右侧「画质补齐」里点「选择 ffmpeg.exe」', 'warn', 7000)
+      toast('还没找到画质增强程序（豆包工作自带的 mediakit-cli）：在右侧「画质补齐」点【重新检测】或【手动指定程序…】', 'warn', 8000)
       return
     }
     downloadShortCurrent({ enhance: target })
@@ -3177,17 +3214,18 @@
       toast('先勾选要下载的分集', 'warn')
       return
     }
-    // 短剧整包补齐：集数多时先确认，避免一次排几十集 4K 编码
+    // 短剧整包补齐：集数多时先确认，避免一次排几十集 4K 云端任务
     let enhance = enhanceTargetFromUi()
+    if (enhance && !state.enhance?.available) await refreshEnhanceStatus({ refresh: true })
     if (enhance && !state.enhance?.available) {
-      toast('本机还没有 ffmpeg，这次只下载原片；补齐需要先指定 ffmpeg.exe', 'warn', 7000)
+      toast('还没找到画质增强程序（豆包工作自带的 mediakit-cli），这次只下载原片；补齐需要先在右侧「画质补齐」指定它', 'warn', 8000)
       enhance = ''
     }
     if (enhance && indexes.length > 3) {
       const label = enhanceLabel(enhance)
       const tip =
         `给 ${indexes.length} 集都补齐到 ${label}？\n\n` +
-        '每集都要重新编码（1080P 大约 1–3 分钟/集，4K 更慢），原片会保留。\n' +
+        '每集都要提交云端 AI 超分（1080P 大约 1 分钟/集以内，4K 更慢），原片会保留。\n' +
         '只想补一两集的话，可以先只勾选那几集。'
       if (!window.confirm(tip)) return
     }
@@ -4896,7 +4934,8 @@
     $('#short-download').addEventListener('click', () => downloadShortCurrent())
     $('#short-enhance-target').addEventListener('change', () => updateShortEnhanceHint())
     $('#short-enhance-download').addEventListener('click', () => downloadShortWithEnhance())
-    $('#short-enhance-pick').addEventListener('click', () => pickFfmpeg())
+    $('#short-enhance-pick').addEventListener('click', () => pickEnhanceCli())
+    $('#short-enhance-rescan')?.addEventListener('click', () => rescanEnhanceCli())
     $('#short-enhance-clear').addEventListener('click', async () => {
       if (!state.enhanceTasks.length) return
       let tasks = null
@@ -5999,7 +6038,7 @@
           }))
         : []
       renderShortQueue()
-      refreshEnhanceStatus()
+      refreshEnhanceStatus({ refresh: true })
       state.shortHistory = Array.isArray(state.config.shortHistory) ? state.config.shortHistory : []
       renderShortHistory()
       window.MusicUI?.init()

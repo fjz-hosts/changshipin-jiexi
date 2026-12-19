@@ -3278,6 +3278,34 @@ body.cinema .video-view video {
   max-height: 132px;
 }
 
+.short-enhance-panel.not-ready {
+  max-height: 56%;
+}
+
+.short-enhance-help {
+  margin: 0 10px 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.short-enhance-help p {
+  margin: 0;
+}
+
+.short-enhance-help p + p {
+  margin-top: 4px;
+}
+
+.short-enhance-help b {
+  color: var(--text);
+  font-weight: 600;
+}
+
 .short-enhance-status {
   margin: 0;
   padding: 2px 12px 8px;

@@ -856,6 +856,31 @@ def short_state(c, http_port):
           box(c, '#short-enhance-clear', 4, badge='top')],
          dim=0.24, **panel_shot(c, '.short-enhance-panel', width=800))
 
+    # 6b) 画质补齐面板：没检测到时怎么解释、去哪手动指定（普通用户看不懂 mediakit-cli）
+    js(c, """(() => {
+      const s = window.__app.getState();
+      s.enhance = {
+        cloud: true,
+        available: false,
+        note: '未检测到画质增强程序（豆包工作自带的 mediakit-cli）',
+        reason: '',
+        failedPath: '',
+        hasDoubao: true,
+        hintPath: 'C:\\\\Users\\\\Public\\\\AppData\\\\Local\\\\Doubao\\\\User Data\\\\Default\\\\sandbox_envs_dir\\\\envs\\\\<编号>\\\\override_dlcs\\\\mediakit-cli.exe',
+      };
+      s.enhanceTasks = [];
+      window.__app.renderEnhanceStatus();
+      window.__app.renderEnhanceTasks();
+      return true;
+    })()""", 0.6)
+    js(c, "(() => { const el = document.querySelector('.short-enhance-panel'); if (el) el.scrollIntoView({ block: 'center' }); return true })()", 0.8)
+    snap(c, 'g-short-enhance-help', 'guide-12-enhance-help',
+         [box(c, '#short-enhance-status', 1),
+          box(c, '#short-enhance-help', 2, badge='left'),
+          box(c, '#short-enhance-pick', 3, badge='top'),
+          box(c, '#short-enhance-rescan', 4, badge='left')],
+         dim=0.24, **panel_shot(c, '.short-enhance-panel', width=800))
+
     # 7) 短视频历史
     js(c, """(() => {
       const list = document.querySelector('#short-history-list');

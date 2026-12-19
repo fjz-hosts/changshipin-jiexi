@@ -734,19 +734,29 @@ async function runSmoke({ app, window, proxy, store }) {
       hint: Boolean(document.querySelector('#short-enhance-hint')),
       api: typeof window.desktop.enhanceStart === 'function',
       cloud: Boolean(status && status.cloud),
+      hintPath: (status && status.hintPath) || '',
+      hasDoubao: Boolean(status && typeof status.hasDoubao === 'boolean'),
+      pick: Boolean(document.querySelector('#short-enhance-pick')),
+      rescan: Boolean(document.querySelector('#short-enhance-rescan')),
+      help: Boolean(document.querySelector('#short-enhance-help')),
       note: (status && status.note) || '',
     })
   })()`)
   const enhanceUi = JSON.parse(enhanceUiCheck)
   check(
-    '补齐：界面有 1080P / 4K 入口，状态显示云端画质环境',
+    '补齐：界面有 1080P / 4K 入口，状态显示云端画质环境，并带手动指定 / 重新检测入口',
     enhanceUi.select === true &&
       enhanceUi.options.join(',') === ',1080p,4k' &&
       enhanceUi.button === true &&
       enhanceUi.panel === true &&
       enhanceUi.hint === true &&
       enhanceUi.api === true &&
-      enhanceUi.cloud === true,
+      enhanceUi.cloud === true &&
+      enhanceUi.hintPath.includes('sandbox_envs_dir') &&
+      enhanceUi.hasDoubao === true &&
+      enhanceUi.pick === true &&
+      enhanceUi.rescan === true &&
+      enhanceUi.help === true,
     enhanceUiCheck,
   )
 

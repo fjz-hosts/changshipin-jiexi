@@ -15,8 +15,12 @@ const {
   taskStatus,
   taskVideoUrl,
   taskError,
+  discoverDoubaoClis,
+  searchHintPath,
+  cliPickStartDir,
   cliCandidates,
   outputPathFor,
+  Enhancer,
 } = require('../src/enhance')
 
 // query-task 完成态的真实返回片段（去掉了几百行无关字段）
@@ -155,13 +159,75 @@ test('mediakit-cli 查找：豆包工作环境的沙箱目录也会枚举', () =
   const local = fs.mkdtempSync(path.join(os.tmpdir(), 'csp-cli-'))
   const envDir = path.join(local, 'Doubao', 'User Data', 'Default', 'sandbox_envs_dir', 'envs', 'uuid-1')
   fs.mkdirSync(path.join(envDir, 'override_dlcs'), { recursive: true })
-  fs.writeFileSync(path.join(envDir, 'override_dlcs', 'mediakit-cli.exe'), 'demo')
-  const list = cliCandidates({ env: { LOCALAPPDATA: local, PATH: '' }, appPath: '' })
-  assert.ok(
-    list.some((item) => item.toLowerCase().endsWith(path.join('override_dlcs', 'mediakit-cli.exe').toLowerCase())),
-    list.join(' | '),
+  const inEnv = path.join(envDir, 'override_dlcs', 'mediakit-cli.exe')
+  fs.writeFileSync(inEnv, 'demo')
+  // 新版豆包工作还会在 .prepared_packages 里预留一份；多配置目录（Profile 1）也要能找到
+  const preparedDir = path.join(
+    local,
+    'Doubao',
+    'User Data',
+    'Profile 1',
+    'sandbox_envs_dir',
+    '.prepared_packages',
+    '2',
+    'dlcs',
+    'hash-1',
   )
+  fs.mkdirSync(preparedDir, { recursive: true })
+  const inPrepared = path.join(preparedDir, 'mediakit-cli.exe')
+  fs.writeFileSync(inPrepared, 'demo')
+  const env = { LOCALAPPDATA: local, PATH: '' }
+  const discovered = discoverDoubaoClis(env)
+  assert.ok(discovered.includes(inEnv), discovered.join(' | '))
+  assert.ok(discovered.includes(inPrepared), discovered.join(' | '))
+  const list = cliCandidates({ env, appPath: '' })
+  assert.ok(list.includes(inEnv) && list.includes(inPrepared), list.join(' | '))
+  assert.equal(cliPickStartDir({ env }), path.dirname(discovered[0]))
+  assert.match(searchHintPath(env), /sandbox_envs_dir/)
   fs.rmSync(local, { recursive: true, force: true })
+})
+
+test('useCli：指定了不能运行的程序时，返回具体失败原因，不偷偷换别的程序', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'csp-badcli-'))
+  const fake = path.join(dir, 'not-cli.exe')
+  fs.writeFileSync(fake, 'not a real exe')
+  const enhancer = new Enhancer({ store: { get: () => '', saveSettings: () => {} } })
+  const used = enhancer.useCli(fake)
+  assert.equal(used.ok, false)
+  assert.match(used.error, /不是 mediakit-cli|运行不起来/)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('未探测到 CLI 时状态不长期缓存，下一次 status 会重新探测', () => {
+  const local = fs.mkdtempSync(path.join(os.tmpdir(), 'csp-cache-'))
+  const savedLocal = process.env.LOCALAPPDATA
+  const savedPath = process.env.PATH
+  process.env.LOCALAPPDATA = local
+  process.env.PATH = ''
+  try {
+    const enhancer = new Enhancer({ store: { get: () => '' } })
+    const first = enhancer.status()
+    assert.equal(first.available, false)
+    assert.equal(typeof first.hintPath, 'string')
+    assert.equal(first.hasDoubao, false)
+    // 模拟用户后来把 mediakit-cli 放进沙箱目录：不应被上一次「不可用」卡死
+    const envDir = path.join(local, 'Doubao', 'User Data', 'Default', 'sandbox_envs_dir', 'envs', 'uuid-1')
+    fs.mkdirSync(path.join(envDir, 'override_dlcs'), { recursive: true })
+    const exe = path.join(envDir, 'override_dlcs', 'mediakit-cli.exe')
+    fs.writeFileSync(exe, 'demo')
+    enhancer.detectedAt = 0
+    const second = enhancer.status()
+    assert.equal(second.hasDoubao, true)
+    assert.ok(enhancer.list !== undefined)
+    assert.ok(second.available === false) // 假 exe 跑不起来，但说明真的重新探测了
+    assert.ok(second.reason === 'version_failed' || second.reason === 'not_cli', second.reason)
+  } finally {
+    if (savedLocal === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = savedLocal
+    if (savedPath === undefined) delete process.env.PATH
+    else process.env.PATH = savedPath
+    fs.rmSync(local, { recursive: true, force: true })
+  }
 })
 
 test('输出文件名：同目录加「 1080P」，重名自动加序号，不覆盖', () => {
