@@ -52,7 +52,6 @@ const {
 } = require('./lines')
 const { resolveSeries, resolvePlatformCover } = require('./series')
 const { DownloadManager } = require('./download')
-const { Enhancer } = require('./enhance')
 const { PLATFORMS, detectPlatformByUrl, platformByKey } = require('./platforms')
 const { SHORT_PLATFORMS, resolveShort, detectShortPlatform } = require('./shortvideo')
 const {
@@ -177,7 +176,6 @@ let proxy = null
 let caster = null
 let updater = null
 let downloader = null
-let enhancer = null
 let musicDownloader = null
 let account = null
 let lastStream = null
@@ -2182,7 +2180,6 @@ function registerIpc() {
       color: item.color,
       partition: item.partition,
       hint: item.hint,
-      enhance: item.enhance || null,
     })),
   )
 
@@ -2269,76 +2266,6 @@ function registerIpc() {
       errorCode: result.ok ? '' : result.error || '下载器拒绝任务',
     })
     return result
-  })
-
-  // -------------------------------------------------------------------------
-  // 清晰度补齐（下载完成后交给豆包工作自带的 mediakit-cli 做云端 AI 超分）
-  // -------------------------------------------------------------------------
-  ipcMain.handle(
-    'enhance:status',
-    (_event, options = {}) =>
-      enhancer?.status({ refresh: Boolean(options?.refresh) }) || {
-        cloud: true,
-        available: false,
-        tasks: [],
-        note: '补齐模块还没准备好',
-      },
-  )
-
-  ipcMain.handle('enhance:pick', async () => {
-    if (!enhancer) return { ok: false, error: '补齐模块还没准备好' }
-    let startDir = ''
-    try {
-      startDir = enhancer.pickStartDir?.() || ''
-    } catch {
-      startDir = ''
-    }
-    const picked = await dialog.showOpenDialog(mainWindow, {
-      title: '选择豆包工作里的 mediakit-cli.exe（画质增强程序）',
-      buttonLabel: '使用这个程序',
-      defaultPath: startDir || undefined,
-      properties: ['openFile'],
-      filters: [
-        { name: 'mediakit-cli.exe（豆包工作的画质增强程序）', extensions: ['exe'] },
-        { name: '所有文件', extensions: ['*'] },
-      ],
-    })
-    if (picked.canceled || !picked.filePaths?.length) {
-      return { ok: false, cancelled: true, ...enhancer.status() }
-    }
-    const result = enhancer.useCli(picked.filePaths[0])
-    if (!result.ok) return { ok: false, error: result.error, ...enhancer.status({ refresh: true }) }
-    return { ok: true, ...enhancer.status({ refresh: true }) }
-  })
-
-  ipcMain.handle('enhance:probe', (_event, file) =>
-    enhancer?.probeFile(String(file || '')) || { ok: false, error: '补齐模块还没准备好' },
-  )
-
-  ipcMain.handle('enhance:start', async (_event, payload = {}) => {
-    if (!enhancer) return { ok: false, error: '补齐模块还没准备好' }
-    const result = await enhancer.start({
-      sourcePath: String(payload.path || ''),
-      target: String(payload.target || ''),
-      title: String(payload.title || ''),
-      platform: String(payload.platform || ''),
-    })
-    account?.track('short_enhance', {
-      platform: String(payload.platform || ''),
-      title: String(payload.title || ''),
-      result: result.ok ? (result.skipped ? 'skipped' : 'ok') : 'fail',
-      errorCode: result.ok ? '' : String(result.error || ''),
-    })
-    return result
-  })
-
-  ipcMain.handle('enhance:cancel', (_event, id) => Boolean(enhancer?.cancel(id)))
-  ipcMain.handle('enhance:clear', () => enhancer?.clearFinished() || [])
-  ipcMain.handle('enhance:reveal', (_event, file) => {
-    const target = String(file || '')
-    if (!target || !fs.existsSync(target)) return false
-    shell.showItemInFolder(target)
-    return true
   })
 
   // 短视频历史（单独一份，和长视频观看历史互不影响）
@@ -2647,11 +2574,6 @@ app.on('before-quit', () => {
     log(`[退出] musicDownloader.cancelAll 失败：${error?.message || error}`)
   }
   try {
-    enhancer?.dispose()
-  } catch (error) {
-    log(`[退出] enhancer.dispose 失败：${error?.message || error}`)
-  }
-  try {
     caster?.dispose()
   } catch (error) {
     log(`[退出] caster.dispose 失败：${error?.message || error}`)
@@ -2742,29 +2664,6 @@ app.whenReady().then(async () => {
     },
     // 分片改走本地代理（Chromium 网络栈），能带上防盗链需要的头，和播放走同一条路
     proxify: (url, job) => proxy.resourceUrl(url, job.referer || '', job.cookie || ''),
-  })
-
-  // 画质补齐：调用本机 mediakit-cli 的云端 AI 超分，把 360P / 720P 的成片补到 1080P / 4K
-  enhancer = new Enhancer({
-    store,
-    log,
-    appPath: path.join(__dirname, '..'),
-    onState: (state) => sendCommand('enhance:state', state),
-    // 成片写成正式下载记录：下载队列里能看到，× 可以连记录带文件一起删
-    onDone: (job) => {
-      if (!job?.outputPath) return
-      store.saveShortDownload({
-        id: job.id,
-        title: `${job.title || path.basename(job.outputPath)}（${job.label}）`,
-        platform: job.platform || '短视频',
-        status: 'done',
-        percent: 100,
-        savedPath: job.outputPath,
-        url: '',
-        own: true,
-        at: Date.now(),
-      })
-    },
   })
 
   // 音乐单独一个文件夹：<下载根目录>/音乐/<平台>/歌曲 - 歌手.mp3|flac

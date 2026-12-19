@@ -28,8 +28,7 @@ const SHORT_PLATFORMS = [
     color: '#ff2d55',
     partition: 'persist:short-douyin',
     hint: 'v.douyin.com/xxx、douyin.com/video/xxx 或 douyin.com/collection/xxx',
-    // 直链常见 720P / 1080P，少量 2K / 4K；没到 1080P 的作品可以本地补齐
-    enhance: { native: '1080p', target: '1080p', note: '抖音网页直链多为 720P / 1080P，源片不到 1080P 时可补齐' },
+    // 直链常见 720P / 1080P，少量 2K / 4K
   },
   {
     key: 'bilibili',
@@ -39,8 +38,7 @@ const SHORT_PLATFORMS = [
     color: '#fb7299',
     partition: 'persist:short-bilibili',
     hint: 'b23.tv/xxx 或 BV 号',
-    // 平台原生就有 4K / 8K（大会员），能直接下高清时不用补；默认不补齐
-    enhance: { native: '4k', target: '', note: 'B 站原生有 4K / 8K（大会员），程序下到的 1080P 及以下可按需补齐' },
+    // 平台原生就有 4K / 8K（大会员），能直接下高清
   },
   {
     key: 'acfun',
@@ -50,7 +48,6 @@ const SHORT_PLATFORMS = [
     color: '#fd4c5d',
     partition: 'persist:short-acfun',
     hint: 'acfun.cn/v/acxxxxx',
-    enhance: { native: '1080p', target: '1080p', note: 'AcFun 直链上限多为 1080P，源片 720P 时可补齐' },
   },
   {
     key: 'hongguo',
@@ -60,8 +57,7 @@ const SHORT_PLATFORMS = [
     color: '#ff6a3d',
     partition: 'persist:short-hongguo',
     hint: 'hongguoduanju.com/detail?series_id=xxx',
-    // 网页版只给 360P 的 mp4，是最需要补齐的平台
-    enhance: { native: '360p', target: '1080p', note: '红果网页版只给 360P，是这几个平台里最需要补齐的' },
+    // 网页版只给 360P 的 mp4
   },
   {
     key: 'kuaishou',
@@ -71,7 +67,6 @@ const SHORT_PLATFORMS = [
     color: '#ff7700',
     partition: 'persist:short-kuaishou',
     hint: 'v.kuaishou.com/xxx',
-    enhance: { native: '1080p', target: '1080p', note: '快手直链常见 720P / 1080P，源片不到 1080P 时可补齐' },
   },
 ]
 

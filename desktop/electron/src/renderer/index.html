@@ -202,7 +202,7 @@
         <div class="short-quick">
           <div class="quick-head">
             <span>短视频平台</span>
-            <small>抖音 · B站 · AcFun · 红果短剧 · 快手；单条视频直接下载 MP4，360P / 720P 可补齐到 1080P / 4K，短剧支持一键下载全集</small>
+            <small>抖音 · B站 · AcFun · 红果短剧 · 快手；单条视频直接下载 MP4，短剧支持一键下载全集</small>
           </div>
           <div class="short-platform-grid" id="short-platform-grid"></div>
         </div>
@@ -235,7 +235,7 @@
                 <svg viewBox="0 0 64 64"><path d="M26 18v28l24-14-24-14Z" fill="currentColor" /></svg>
               </div>
               <h2>短视频 / 短剧，一条链接直接下载</h2>
-              <p>支持选择清晰度下载 MP4；短剧和合集可以勾选分集，一次下载全集；不够清的视频可以先下载，再用「画质补齐」经云端 AI 超分升到 1080P / 4K</p>
+              <p>支持选择清晰度下载 MP4；短剧和合集可以勾选分集，一次下载全集</p>
               <ol class="steps">
                 <li><b>1</b><span>复制分享链接或作品页链接</span></li>
                 <li><b>2</b><span>粘贴到上方输入框</span></li>
@@ -280,20 +280,10 @@
                     </label>
                     <button class="primary-sm" id="short-play">播放</button>
                     <button class="primary-sm" id="short-download">下载 MP4</button>
-                    <label class="quality-field enhance-field">
-                      <span>补齐</span>
-                      <select class="select" id="short-enhance-target" aria-label="补齐清晰度">
-                        <option value="">不补齐</option>
-                        <option value="1080p">1080P</option>
-                        <option value="4k">4K</option>
-                      </select>
-                    </label>
-                    <button class="ghost-sm" id="short-enhance-download" title="先下载原片，下完自动送云端 AI 超分补到所选清晰度（原片保留）">下载并补齐</button>
                     <button class="ghost-sm" id="short-cast" title="投屏到电视 / 大屏">投屏</button>
                     <button class="ghost-sm" id="short-open">打开原平台</button>
                   </div>
                   <p class="short-note" id="short-note"></p>
-                  <p class="short-enhance-hint" id="short-enhance-hint" hidden></p>
                 </div>
               </div>
 
@@ -330,27 +320,6 @@
               </div>
             </section>
 
-            <section class="panel short-enhance-panel" id="short-enhance-panel">
-              <header>
-                <h3>画质补齐 <span class="legend" id="short-enhance-legend"></span></h3>
-                <div class="panel-actions">
-                  <button class="mini-btn" id="short-enhance-rescan" title="重新检测豆包工作自带的画质增强程序">重新检测</button>
-                  <button class="mini-btn" id="short-enhance-clear" title="清理已完成 / 已取消的补齐记录（不会删文件）">清理</button>
-                </div>
-              </header>
-              <p class="short-enhance-status" id="short-enhance-status">正在检测本机云端画质环境…</p>
-              <div class="short-enhance-help" id="short-enhance-help" hidden>
-                <p>画质补齐借用「豆包工作」自带的 <b>mediakit-cli</b> 程序联网做 AI 超分，不是要你另外下载的软件。</p>
-                <p id="short-enhance-steps"></p>
-              </div>
-              <div class="row-btns">
-                <button class="ghost-sm" id="short-enhance-pick">手动指定程序…</button>
-              </div>
-              <ul class="short-queue-list" id="short-enhance-list">
-                <li class="short-queue-empty">还没有补齐任务</li>
-              </ul>
-            </section>
-
             <section class="panel short-history-panel">
               <header>
                 <h3>短视频历史 <span class="legend" id="short-history-legend"></span></h3>
@@ -368,7 +337,7 @@
               <div class="short-help">
                 <p>· 下载默认保存到程序安装目录旁的「音视频解析下载」文件夹（老用户沿用「视频解析下载」），短剧会自动放进「剧名」文件夹。</p>
                 <p>· B 站登录后通常能下到 1080P：B 站 1080P 是音视频分离流，下载时由程序内部自动合并成一个 MP4（不需要额外组件）；1080P60 / 4K / HDR 暂不支持。红果短剧网页版只开放前几集，其余分集需要红果 App。</p>
-                <p>· 清晰度不够时可以用「补齐」：下载后送云端 AI 超分把 360P / 720P 重绘到 1080P 或 4K（原片保留）。这是真的重建细节，不是本地插值放大；它借用豆包工作自带的 mediakit-cli（不是要另外下载的软件）。右侧「画质补齐」没找到时会写明怎么点【手动指定程序…】选 mediakit-cli.exe，也可以先打开一次豆包工作再点【重新检测】；找不到就不补齐，也不会退回本地放大。云端限制：时长 ≤ 10 分钟、长边 ≤ 2560。平台原生就有 1080P / 4K 时直接下原生更清晰。</p>
+                <p>· 清晰度以平台提供的为准：平台能下到 1080P / 4K 时直接选对应清晰度下载即可。</p>
                 <p>· 解析失败时可以点平台卡片进入原平台页面，登录后再回来重试。</p>
                 <p>· 请只下载自己有权保存的内容，并遵守平台服务条款。</p>
               </div>
@@ -1213,7 +1182,7 @@
                 <figcaption>如果系统弹出防火墙提示，请点「允许」，投屏和局域网播放需要用到。</figcaption>
               </figure>
               <ul class="guide-points">
-                <li>HLS 分片合并是程序内置的，不需要额外组件。画质补齐借用「豆包工作」自带的 mediakit-cli 联网做云端 AI 超分，不用单独下载，也不随安装包分发。</li>
+                <li>HLS 分片合并是程序内置的，不需要额外组件。</li>
                 <li>覆盖安装新版本<strong>不会清空</strong>设置、观看历史和下载目录，直接装就行。</li>
                 <li>被杀毒软件 / 安全软件拦截时，先允许再安装；装完可以把它加入信任。</li>
               </ul>
@@ -1541,20 +1510,8 @@
                 <figcaption><b>①</b> 五个平台卡片（右上角是登录状态）　<b>②</b> 粘贴链接 + 解析视频</figcaption>
               </figure>
               <figure class="guide-figure">
-                <img src="assets/guide/guide-12-result.webp" alt="① 清晰度 / 播放 / 下载 MP4 / 补齐 / 下载并补齐 / 投屏 / 打开原平台 ② 视频在上方播放 ③ 平台说明" />
-                <figcaption><b>①</b> 清晰度 / 播放 / 下载 MP4 / 补齐 / 下载并补齐 / 投屏 / 打开原平台　<b>②</b> 视频在上方播放　<b>③</b> 平台说明</figcaption>
-              </figure>
-              <figure class="guide-figure">
-                <img src="assets/guide/guide-12-enhance.webp" alt="画质补齐：① 补齐目标（不补齐 / 1080P / 4K） ② 下载并补齐 ③ 这一行说明本次会补到哪一档" />
-                <figcaption>画质补齐：<b>①</b> 补齐目标（不补齐 / 1080P / 4K）　<b>②</b> 下载并补齐　<b>③</b> 这一行说明本次会补到哪一档</figcaption>
-              </figure>
-              <figure class="guide-figure">
-                <img src="assets/guide/guide-12-enhance-panel.webp" alt="右侧「画质补齐」：① 云端画质增强是否就绪 ② 手动指定 / 更换程序 ③ 任务阶段与已等时长，进行中可取消，完成后可定位文件 ④ 清理记录" />
-                <figcaption>右侧「画质补齐」：<b>①</b> 云端画质增强是否就绪　<b>②</b> 手动指定 / 更换程序　<b>③</b> 任务阶段与已等时长，进行中可取消，完成后可定位文件　<b>④</b> 清理记录</figcaption>
-              </figure>
-              <figure class="guide-figure">
-                <img src="assets/guide/guide-12-enhance-help.webp" alt="没检测到画质增强程序时：① 明确说明缺什么 ② 用大白话解释 mediakit-cli 是什么、怎么指定 ③ 手动指定程序（文件框会直接打开它所在的文件夹） ④" />
-                <figcaption>没检测到画质增强程序时：<b>①</b> 明确说明缺什么　<b>②</b> 用大白话解释 mediakit-cli 是什么、怎么指定　<b>③</b> 手动指定程序（文件框会直接打开它所在的文件夹）　<b>④</b> 重新检测</figcaption>
+                <img src="assets/guide/guide-12-result.webp" alt="① 清晰度 / 播放 / 下载 MP4 / 投屏 / 打开原平台 ② 视频在上方播放 ③ 平台说明" />
+                <figcaption><b>①</b> 清晰度 / 播放 / 下载 MP4 / 投屏 / 打开原平台　<b>②</b> 视频在上方播放　<b>③</b> 平台说明</figcaption>
               </figure>
               <figure class="guide-figure">
                 <img src="assets/guide/guide-12-series.webp" alt="短剧 / 合集：① 全选 ② 一键下载全集 ③ 分集勾选 ④ 总集数" />
@@ -1571,13 +1528,7 @@
               <ul class="guide-points">
                 <li>抖音、B站、快手的<strong>分享短链可以直接粘贴</strong>，比如 v.douyin.com、b23.tv、v.kuaishou.com；粘贴后点「解析视频」，解析成功后视频在上方播放。</li>
                 <li>视频下面是清晰度选择，以及「播放」「下载 MP4」「投屏」和「打开原平台」；内容变长的时候，整个页面一起上下滚动，没有单独的小滚动条。</li>
-                <li>清晰度不够时用「补齐」：先在「补齐」里选 1080P 或 4K，再点「下载并补齐」。程序会先把原片下下来，然后<strong>送云端做 AI 超分</strong>，重绘出来的成片会下载到同一个文件夹、文件名带「 1080P」或「 4K」，原片保留不删。竖屏按短边算（1080 就是 1080×1920），横屏按高度算（4K 就是 3840×2160）。</li>
-                <li>补齐目标默认按平台来：红果短剧网页版只给 360P，默认补到 1080P；抖音、快手、AcFun 也默认 1080P；B 站原生就有 4K / 8K（大会员），默认选「不补齐」，因为原生 4K 直接下比放大更清楚。源片本身已经到了目标清晰度，程序会直接跳过，不会白跑一遍云端任务。</li>
-                <li>右侧「画质补齐」显示云端画质增强是否就绪：这个能力借用「豆包工作」自带的 <strong>mediakit-cli</strong> 程序（带账号凭证）联网做 AI 超分，<strong>不是要另外下载的软件，也不随安装包分发</strong>。程序会自动去豆包工作的目录里找（多个沙箱、预留的程序包都会找），找到就用它自己的 doctor 确认云端就绪；每次切到短视频都会重新检查，不会因为一次没找到就一整天用不了。</li>
-                <li>如果面板显示「未检测到画质增强程序」，它会直接解释 mediakit-cli 是什么、去哪里找：点「手动指定程序…」后，文件框会直接打开到它所在的文件夹，选中 <strong>mediakit-cli.exe</strong> 即可（选一次会记住）；也可以先打开一次豆包工作，再点右上角「重新检测」。实在没有装豆包工作，其它功能不受影响，只是不能补齐清晰度；补齐不会退回本地放大糊弄。</li>
-                <li>云端没有逐帧进度，所以补齐任务显示的是阶段（排队 / 云端超分处理中 / 下载成片）和已经等了多少时间，不给假百分比；随时可以取消，取消后本地不会留半成品（云端任务可能还在跑，成片不会再下载）。成片完成后会写进右侧「下载队列」，和普通下载一样可以 ↗ 定位、× 连记录带文件一起删。下载队列里已经下好的视频，点条目上的 ↑ 也能直接补，不用重新下载。</li>
-                <li>短剧「一键下载全集」会用当前「补齐」设置一起处理；超过 3 集会先弹一次确认，因为每集都要提交云端任务，1080P 快一些、4K 很慢（10 分钟以内的片子通常 10～40 分钟）。只想补一两集就先只勾选那几集。</li>
-                <li>补齐走的是云端 AI 超分（和豆包工作同一个能力），会真的重建细节，不是把画面拉大；但它有硬限制：<strong>时长 ≤ 10 分钟、长边 360–2560、短边 360–1440、文件 < 10GB</strong>，超了会直接说明原因，不会截断硬跑。4K 按分钟计，10 分钟以内的片子通常要 10～40 分钟，点之前会先确认一次。平台本身能下到 1080P / 4K 时，直接下原生永远比补齐更好。</li>
+                <li>清晰度以平台提供的为准：平台原生能下到 1080P / 4K 时，在清晰度下拉里直接选对应档位下载即可。选好清晰度点「下载 MP4」，同一时间多条任务会排队依次下载。</li>
                 <li>短剧或者合集会在下面列出分集：点「全选」，再点「一键下载全集」。程序会自动创建以剧名命名的文件夹，分集按集数命名；已经下过的同名文件会自动跳过。</li>
                 <li>右侧「下载队列」会记住下载过的视频，关掉软件再打开还在：点 <b>↗</b> 在文件夹中定位文件，点 <b>×</b> 删除这条记录并同时删除对应的视频文件。</li>
                 <li>「清空记录」会清掉已完成和已中断的记录与文件，正在下载的任务不受影响；重启前没下完的任务会显示「已中断」。</li>

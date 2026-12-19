@@ -106,7 +106,7 @@ node scripts\sync-releases.mjs --no-cleanup
 ## 3. 发版前测试
 
 ```powershell
-# 无头自检（61 项）
+# 无头自检（56 项）
 powershell -ExecutionPolicy Bypass -File desktop\verify.ps1
 
 # 界面回归（需要先启动开发版并开 9345 调试端口）
@@ -114,7 +114,6 @@ node tools\cdp-test8.mjs
 node tools\cdp-test9.mjs
 node tools\cdp-test10.mjs   # 下载记录：持久化 / 单条删除 / 清空（含删文件）
 node tools\cdp-test11.mjs   # 切换平台 / 模式时暂停播放
-node tools\cdp-test12.mjs   # 云端补齐：成片进下载队列 + × 删记录删文件（需本机 mediakit-cli）
 ```
 
 ## 4. 其它约定
@@ -123,10 +122,8 @@ node tools\cdp-test12.mjs   # 云端补齐：成片进下载队列 + × 删记�
 - GitHub push 一律带 `-c http.proxy= -c https.proxy=` 绕过失效代理，失败重试。
 - 不要用 PowerShell 5.1 无 BOM 写 `.ps1` / `使用说明.txt`；README 不带 BOM。
 - 版本号只改 `desktop\electron\package.json` 的 `version`；CI 会按 workflow 输入的版本号重新设置。
-- **安装包不再内置 ffmpeg**（1.7.1 起）：画质补齐改走云端 AI 超分，`src\enhance.js` 调本机的
-  `mediakit-cli`（豆包工作环境自带，路径含沙箱 UUID、凭证是账号级 api_key，两者都**不能**进安装包）。
-  检测不到就明确提示不可用，**禁止再退回本地 ffmpeg 插值放大**——1.7.0 就是这么做的，实测体积涨 12 倍、清晰度不如原片，被用户否决。
-  相关旧文件（`scripts\fetch-ffmpeg.mjs`、`build\ffmpeg-hook.js`、`vendor\ffmpeg\`）已删除，别再恢复。
+- **画质补齐已撤掉（1.7.4 起，用户明确要求）**：`mediakit-cli` 的云端鉴权只接受豆包工作派发任务时注入的运行时环境变量，普通启动的客户端拿不到，界面只会一直显示未就绪。相关入口、`src\enhance.js`、单测、IPC / preload 接口和 `tools\cdp-test12.mjs` 都已删除，**不要再恢复画质补齐入口、mediakit-cli 桥接或本地 ffmpeg 放大**。安装包不内置 ffmpeg，也不依赖 mediakit-cli。
+  旧版下载记录里的 `own` 标记（补齐成片）仍保留删除兼容：`short:download:remove` / `clear` 通过它允许删除下载目录外的自家成片，别删这段逻辑。
 - 发版记录同步更新：`README.md` 的更新记录、`项目开发交接文档.md` 的版本历史/安装路径/Release 链接。
 - **更新日志是应用内功能，必须同步**：每次发版在 `desktop/electron/src/renderer/changelog.js` 的 `window.APP_CHANGELOG` **最前面**加一条当前版本（版本号与 package.json 一致，写清楚具体改了什么），否则用户点「设置 → 关于 → 更新日志」看不到本次内容。README / 交接文档也要同步。
 - **不要再加入手机端**：用户已明确不要手机版，也不再需要扫码下载。
@@ -157,7 +154,7 @@ node tools\cdp-test12.mjs   # 云端补齐：成片进下载队列 + × 删记�
 改界面（布局、按钮、平台卡片、弹窗、提示条、文案）之后，**同一版必须重新生成「使用教程 · 图文版」的截图和 PDF**，
 不能只改代码。用户明确要求过这一条：界面已经改了、教程里还是旧界面，算没做完。
 
-**教程的详细程度以 18 分钟视频教程为准**（用户 2026-11 明确要求）：16 节、52 张图，
+**教程的详细程度以 18 分钟视频教程为准**（用户 2026-11 明确要求）：16 节、49 张图，
 每一句解说词都要在图文里出现，每个按钮 / 每个注意事项都要有对应截图。新增功能时同样补图、补文字，
 不要退回「一章一张截图」的简版。
 
@@ -198,7 +195,7 @@ powershell -ExecutionPolicy Bypass -File desktop\verify.ps1
 - 图里的编号 ①②③ 是 `boxes` 里的 label，figcaption 里的编号必须和它一一对应；界面元素挪了位置就同时改 box 和文案。
 - `capture_full.py` 用 `.tmp\guide\userdata` 和本地 `poster.mp4` / `short-poster.mp4` / `demo.mp3` 演示，不碰正式安装目录；
   短视频、投屏、音乐、找剧都是注入的演示数据，不联网（内置浏览器那张除外，它会真的打开芒果TV首页）。
-- **不要给教程图片加 `loading="lazy"`**：`verify.ps1` 会检查 52 张图是否全部解码，lazy 会让它判失败。
+- **不要给教程图片加 `loading="lazy"`**：`verify.ps1` 会检查 49 张图是否全部解码，lazy 会让它判失败。
 - 教程截图会带 `CHANGSPIN_SKIP_LOGIN=1` 启动（见 `tools/guide/capture.py` 的 `launch()`），
   否则登录闸门会挡住主界面；登录页那张图是在截图会话里临时取消 `#account-gate` 的 hidden 后拍的。
 - `desktop\verify.ps1` 的「图文教程：入口 / 章节 / 配图加载」一项会核对 `sections` / `navs` / `images` / `loaded`；
