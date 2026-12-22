@@ -19,6 +19,56 @@ const UA =
 
 const MAX_PLAYLIST_BYTES = 6 * 1024 * 1024
 const STATE_THROTTLE = 350
+// 采集站 CDN 没有稳定的长连接：偶尔直接回 5xx / 限流，重试一两次通常就恢复
+const TRANSIENT_HTTP_STATUS = new Set([408, 425, 429, 500, 502, 503, 504])
+const RETRY_DELAYS = [0, 350, 800, 1400]
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function describeFetchError(error) {
+  const raw = String(error?.message || error)
+  const cause = error?.cause
+  const code = cause?.code || cause?.errno || ''
+  const detail = cause?.message ? `: ${String(cause.message).slice(0, 80)}` : ''
+  return `${raw.slice(0, 60)}${code ? ` (${code})` : ''}${detail}`.slice(0, 180)
+}
+
+function isNetworkError(error) {
+  const text = `${String(error?.message || error)} ${String(error?.cause?.code || '')} ${String(error?.cause?.message || '')}`
+  return /fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|socket hang up|Client network socket|network/i.test(
+    text,
+  )
+}
+
+// 给界面 / 下载队列一个看得懂的原因，而不是干巴巴的 "fetch failed"
+function friendlyDownloadError(error) {
+  const raw = String(error?.message || error)
+  if (!isNetworkError(error)) return raw.slice(0, 200)
+  const code = error?.cause?.code || ''
+  if (/ECONNRESET|Client network socket/i.test(`${code} ${error?.cause?.message || ''}`)) {
+    return '网络连接被对方重置（ECONNRESET），已自动重试仍失败；请稍后重试或重新解析后再下载'
+  }
+  if (/ETIMEDOUT|timeout/i.test(`${raw} ${code}`)) return '网络请求超时，请检查网络后重试'
+  return `网络请求失败${code ? `（${code}）` : ''}，已自动重试仍失败；请稍后重试`
+}
+
+// 白得等采集站会把 TS 分片伪装成 .jpeg：每个分片前面拼几十字节 JFIF/PNG 图片头，
+// 后面才是完整的 188 字节 TS 包。直接拼接会每 2 秒混进一段图片头，播放器容易卡顿 / 花屏，
+// 所以落盘前识别并去掉伪装头；不是伪装分片就原样返回。
+function stripDisguisedImageHeader(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 400) return buffer
+  const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff
+  const isPng = buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47
+  if (!isJpeg && !isPng) return buffer
+  const limit = Math.min(1024, buffer.length - 376)
+  for (let offset = 4; offset <= limit; offset += 1) {
+    if (buffer[offset] !== 0x47) continue
+    if (buffer[offset + 188] !== 0x47 || buffer[offset + 376] !== 0x47) continue
+    if ((buffer.length - offset) % 188 !== 0) continue
+    return buffer.subarray(offset)
+  }
+  return buffer
+}
 
 function sanitizeFileName(raw, fallback = '视频') {
   const cleaned = String(raw || '')
@@ -372,7 +422,8 @@ class DownloadManager {
 
   async _run(job) {
     try {
-      fs.mkdirSync(job.dir, { recursive: true })
+      // Windows 上对盘符根目录（如 G:\）调 mkdirSync(..., {recursive:true}) 会报 EPERM，已存在就别建
+      if (!fs.existsSync(job.dir)) fs.mkdirSync(job.dir, { recursive: true })
       if (job.dash) {
         await this._downloadDash(job, job.baseName)
       } else {
@@ -396,7 +447,7 @@ class DownloadManager {
         }
       }
       job.state.status = cancelled ? 'cancelled' : 'failed'
-      job.state.error = cancelled ? '' : String(error?.message || error).slice(0, 200)
+      job.state.error = cancelled ? '' : friendlyDownloadError(error)
       this.emit(job)
       if (!cancelled) this.log(`[下载] 失败：${error?.stack || error}`)
     } finally {
@@ -442,8 +493,8 @@ class DownloadManager {
     for (const id of this.jobs.keys()) this.cancel(id)
   }
 
-  async _fetch(job, url, timeoutMs = 30000, viaProxy = false, headers = job.headers) {
-    const target = viaProxy && this.proxify ? this.proxify(url, job) : url
+  _fetchOnce(job, url, timeoutMs = 30000, viaProxy = false, headers = job.headers, proxyOptions = null) {
+    const target = viaProxy && this.proxify ? this.proxify(url, job, proxyOptions) : url
     const timeout = AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : null
     const signal =
       job.controller?.signal && timeout && AbortSignal.any
@@ -454,6 +505,36 @@ class DownloadManager {
       redirect: 'follow',
       signal,
     })
+  }
+
+  // 采集站 CDN 经常在 TLS 握手阶段直接重置连接（Node 的 fetch 报 "fetch failed" / ECONNRESET），
+  // 偶尔还会回 502 / 503 / 504。这类错误重试一两次通常就能通，不能一次失败就让整个下载任务挂掉。
+  // 手动取消（AbortError）不重试，HTTP 403 / 410 这类明确结果也原样交给调用方处理。
+  async _fetch(job, url, timeoutMs = 30000, viaProxy = false, headers = job.headers, proxyOptions = null, attempts = RETRY_DELAYS.length) {
+    let lastError = null
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (job.cancelled) throw new Error('已取消')
+      const delay = RETRY_DELAYS[Math.min(attempt + 1, RETRY_DELAYS.length - 1)]
+      let retryReason = ''
+      try {
+        const response = await this._fetchOnce(job, url, timeoutMs, viaProxy, headers, proxyOptions)
+        if (!TRANSIENT_HTTP_STATUS.has(response.status) || attempt === attempts - 1) return response
+        retryReason = `HTTP ${response.status}`
+        try {
+          await response.body?.cancel()
+        } catch {
+          /* 忽略 */
+        }
+      } catch (error) {
+        lastError = error
+        if (job.cancelled || error?.name === 'AbortError') throw error
+        if (attempt === attempts - 1) throw error
+        retryReason = describeFetchError(error)
+      }
+      this.log(`[下载] 请求失败（${retryReason}），${delay}ms 后重试 ${attempt + 1}/${attempts - 1}`)
+      await sleep(delay)
+    }
+    throw lastError
   }
 
   // 抖音等平台把整份登录 Cookie 塞进请求头时，CDN 会返回 431（Request Header Fields Too Large）。
@@ -582,17 +663,32 @@ class DownloadManager {
     this.emit(job)
   }
 
+  // 播放列表的两种取法：先直连（Node fetch，支持重试），彻底连不上再走本地代理（Chromium 网络栈）。
+  // 采集站 CDN 经常重置 Node 的 TLS 握手，但播放走代理一直正常，下载没理由因此失败。
+  async _loadPlaylist(job, url, label) {
+    try {
+      const response = await this._fetch(job, url, 150000)
+      if (!response.ok) throw new Error(`${label}请求失败：HTTP ${response.status}`)
+      return { text: await readText(response), baseUrl: response.url || url }
+    } catch (error) {
+      if (!this.proxify || job.cancelled || !isNetworkError(error)) throw error
+      this.log(`[下载] ${label}直连失败（${describeFetchError(error)}），改走本地代理重试`)
+      // raw: true → 让代理原样返回播放列表，不要改写成代理地址（分片由下载器自己取）
+      const response = await this._fetch(job, url, 150000, true, job.headers, { raw: true })
+      if (!response.ok) throw new Error(`${label}请求失败：HTTP ${response.status}`)
+      return { text: await readText(response), baseUrl: url }
+    }
+  }
+
   // 解析主播放列表，拿到可直接下载的分片列表
   async _openPlaylist(job) {
-    const topResponse = await this._fetch(job, job.target, 150000)
-    if (!topResponse.ok) throw new Error(`播放列表请求失败：HTTP ${topResponse.status}`)
-    let playlist = parsePlaylist(await readText(topResponse), job.target)
+    const top = await this._loadPlaylist(job, job.target, '播放列表')
+    let playlist = parsePlaylist(top.text, top.baseUrl)
     if (playlist.isMaster) {
       const best = [...playlist.variants].sort((left, right) => right.bandwidth - left.bandwidth)[0]
       if (!best?.uri) throw new Error('播放列表里没有可用的清晰度')
-      const response = await this._fetch(job, best.uri, 150000)
-      if (!response.ok) throw new Error(`清晰度播放列表请求失败：HTTP ${response.status}`)
-      playlist = parsePlaylist(await readText(response), best.uri)
+      const child = await this._loadPlaylist(job, best.uri, '清晰度播放列表')
+      playlist = parsePlaylist(child.text, child.baseUrl)
     }
     if (playlist.encryptedUnsupported) {
       throw new Error(`该视频使用 ${playlist.encryptedUnsupported} 加密（DRM），暂不支持下载`)
@@ -645,6 +741,7 @@ class DownloadManager {
           const decipher = crypto.createDecipheriv('aes-128-cbc', keyBuffer, iv)
           buffer = Buffer.concat([decipher.update(buffer), decipher.final()])
         }
+        buffer = stripDisguisedImageHeader(buffer)
         fs.writeFileSync(segmentPath, buffer)
         bytes += buffer.length
       }
@@ -672,7 +769,8 @@ class DownloadManager {
     if (fs.existsSync(mapPath)) chunks.push(fs.readFileSync(mapPath))
     for (let index = 0; index < result.total; index += 1) {
       const segmentPath = this._segPath(job, index)
-      if (fs.existsSync(segmentPath)) chunks.push(fs.readFileSync(segmentPath))
+      // 旧版本续传缓存里的分片可能还带伪装图片头，合并前再清一次
+      if (fs.existsSync(segmentPath)) chunks.push(stripDisguisedImageHeader(fs.readFileSync(segmentPath)))
     }
     const joined = Buffer.concat(chunks)
     const output = isFmp4 ? joined : transmuxToMp4(joined)
@@ -721,7 +819,7 @@ class DownloadManager {
       for (let index = 0; index < result.total; index += 1) {
         if (job.cancelled) break
         const segmentPath = this._segPath(job, index)
-        if (fs.existsSync(segmentPath)) await write(fs.readFileSync(segmentPath))
+        if (fs.existsSync(segmentPath)) await write(stripDisguisedImageHeader(fs.readFileSync(segmentPath)))
       }
     } finally {
       await new Promise((resolve) => stream.end(resolve))
@@ -739,4 +837,4 @@ class DownloadManager {
   }
 }
 
-module.exports = { DownloadManager, sanitizeFileName, parsePlaylist }
+module.exports = { DownloadManager, sanitizeFileName, parsePlaylist, stripDisguisedImageHeader }

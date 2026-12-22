@@ -125,6 +125,15 @@ async function runSmoke({ app, window, proxy, store }) {
     check('密钥地址被改写', /#EXT-X-KEY:.*URI="http:\/\/127\.0\.0\.1:\d+\/stream\?/.test(playlistText))
     check('绝对分片地址被改写', !playlistText.includes(`127.0.0.1:${testPort}/seg2.ts`), '应只剩代理地址')
 
+    // raw 模式（nr=1）：下载器自己解析播放列表，代理不能改写成代理地址
+    const rawResponse = await net.fetch(proxy.resourceUrl(upstreamPlaylist, 'https://www.iqiyi.com/', '', '', { raw: true }))
+    const rawText = await rawResponse.text()
+    check(
+      '代理播放列表 raw 模式原样返回',
+      rawResponse.status === 200 && /^seg1\.ts$/m.test(rawText) && !rawText.includes('/stream?t='),
+      rawText.slice(0, 120),
+    )
+
     const segmentUrl = playlistText
       .split('\n')
       .map((line) => line.trim())

@@ -90,12 +90,14 @@ class StreamProxy {
     this.server = null
   }
 
-  resourceUrl(target, referer = '', cookie = '', host = '') {
+  resourceUrl(target, referer = '', cookie = '', host = '', options = null) {
     const search = new URLSearchParams()
     search.set('t', this.token)
     search.set('u', Buffer.from(String(target), 'utf8').toString('base64url'))
     if (referer) search.set('r', Buffer.from(String(referer), 'utf8').toString('base64url'))
     if (cookie) search.set('c', Buffer.from(String(cookie), 'utf8').toString('base64url'))
+    // raw=1：原样透传播放列表（下载器要自己解析分片，不能被改写成代理地址）
+    if (options && options.raw) search.set('nr', '1')
     const origin = host ? `http://${host}` : this.base
     return `${origin}/stream?${search.toString()}`
   }
@@ -195,7 +197,8 @@ class StreamProxy {
     // 播放列表里的相对地址要改回「请求者看到的地址」：本机播放是 127.0.0.1，
     // 电视投屏是这个局域网地址，这样才能各自拉到分片。
     const origin = this._originOf(request)
-    await this._pipe(request, response, target, referer, cookie, origin)
+    const rewritePlaylist = url.searchParams.get('nr') !== '1'
+    await this._pipe(request, response, target, referer, cookie, origin, rewritePlaylist)
   }
 
   _originOf(request) {
@@ -332,7 +335,7 @@ class StreamProxy {
       .join('\n')
   }
 
-  async _pipe(request, response, target, referer, cookie = '', origin = '') {
+  async _pipe(request, response, target, referer, cookie = '', origin = '', rewritePlaylist = true) {
     const headers = {
       'user-agent': UA,
       accept: '*/*',
@@ -378,7 +381,7 @@ class StreamProxy {
         return
       }
       const body = Buffer.concat(chunks).toString('utf8')
-      const rewritten = body.trimStart().startsWith('#EXTM3U')
+      const rewritten = rewritePlaylist && body.trimStart().startsWith('#EXTM3U')
         ? this._rewritePlaylist(body, target, cookie, referer, origin)
         : body
       const buffer = Buffer.from(rewritten, 'utf8')

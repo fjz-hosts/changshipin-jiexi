@@ -2750,7 +2750,7 @@ app.whenReady().then(async () => {
       }
     },
     // 分片改走本地代理（Chromium 网络栈），能带上防盗链需要的头，和播放走同一条路
-    proxify: (url, job) => proxy.resourceUrl(url, job.referer || '', job.cookie || ''),
+    proxify: (url, job, options) => proxy.resourceUrl(url, job.referer || '', job.cookie || '', '', options),
   })
 
   // 音乐单独一个文件夹：<下载根目录>/音乐/<平台>/歌曲 - 歌手.mp3|flac
@@ -2764,7 +2764,7 @@ app.whenReady().then(async () => {
     log,
     dir: musicDir,
     onState: (state) => sendCommand('music:download-state', state),
-    proxify: (url, job) => proxy.resourceUrl(url, job.referer || '', job.cookie || ''),
+    proxify: (url, job, options) => proxy.resourceUrl(url, job.referer || '', job.cookie || '', '', options),
   })
 
   updater = new UpdateManager({
