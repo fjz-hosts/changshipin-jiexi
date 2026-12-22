@@ -6,6 +6,7 @@ const fs = require('node:fs')
 const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
+const { EventEmitter } = require('node:events')
 const { DownloadManager, stripDisguisedImageHeader } = require('../src/download')
 
 function tempDir() {
@@ -116,6 +117,89 @@ test('下载：播放列表直连网络错误时回落本地代理，并让代�
     const playlistCall = proxyCalls.find((item) => item.target === target)
     assert.ok(playlistCall, '播放列表应改走代理')
     assert.equal(playlistCall.raw, true, '播放列表通过代理时应使用 raw 模式')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    await close(server)
+  }
+})
+
+test('下载：HLS 的 TS 分片流式转封装成 .mp4（init 段只写一次，按分片顺序写数据）', async () => {
+  const server = http.createServer((request, response) => {
+    if (request.url === '/index.m3u8') {
+      response.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
+      response.end('#EXTM3U\n#EXTINF:2.0,\nseg0.ts\n#EXTINF:2.0,\nseg1.ts\n#EXT-X-ENDLIST\n')
+      return
+    }
+    if (request.url === '/seg0.ts' || request.url === '/seg1.ts') {
+      response.writeHead(200, { 'content-type': 'video/mp2t' })
+      response.end(request.url === '/seg0.ts' ? Buffer.alloc(188, 0x47) : Buffer.alloc(376, 0x47))
+      return
+    }
+    response.writeHead(404)
+    response.end('nope')
+  })
+  const port = await listen(server)
+  const dir = tempDir()
+  const muxPath = require.resolve('mux.js')
+  const originalMux = require.cache[muxPath]
+  const pushed = []
+  class FakeTransmuxer extends EventEmitter {
+    push(buffer) {
+      pushed.push(Buffer.from(buffer))
+    }
+    flush() {
+      const last = pushed[pushed.length - 1]
+      // 真实 mux.js 每个分片 flush 都会带一份相同的 initSegment + 该片的数据
+      this.emit('data', {
+        initSegment: new Uint8Array(Buffer.from('INIT')),
+        data: new Uint8Array(Buffer.concat([Buffer.from('SEG:'), Buffer.from(String(last.length))])),
+      })
+    }
+  }
+  require.cache[muxPath] = { id: muxPath, filename: muxPath, loaded: true, exports: { mp4: { Transmuxer: FakeTransmuxer } } }
+  const manager = new DownloadManager({ log: () => {}, dir })
+  try {
+    const started = manager.start({ url: `http://127.0.0.1:${port}/index.m3u8`, title: '转封装测试' })
+    assert.equal(started.ok, true)
+    const state = await waitDone(manager, started.id)
+    assert.equal(state.status, 'done', state.error)
+    assert.ok(state.savedPath.endsWith('.mp4'), state.savedPath)
+    assert.equal(state.kind, 'mp4')
+    assert.deepEqual(pushed.map((buf) => buf.length), [188, 376])
+    assert.equal(fs.readFileSync(state.savedPath, 'utf8'), 'INITSEG:188SEG:376')
+  } finally {
+    if (originalMux) require.cache[muxPath] = originalMux
+    else delete require.cache[muxPath]
+    fs.rmSync(dir, { recursive: true, force: true })
+    await close(server)
+  }
+})
+
+test('下载：fMP4 分片（EXT-X-MAP + .m4s）直接拼成 .mp4', async () => {
+  const server = http.createServer((request, response) => {
+    if (request.url === '/index.m3u8') {
+      response.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
+      response.end('#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2.0,\nseg0.m4s\n#EXTINF:2.0,\nseg1.m4s\n#EXT-X-ENDLIST\n')
+      return
+    }
+    if (request.url === '/init.mp4' || request.url === '/seg0.m4s' || request.url === '/seg1.m4s') {
+      response.writeHead(200, { 'content-type': 'video/mp4' })
+      response.end(`BOX-${request.url}`)
+      return
+    }
+    response.writeHead(404)
+    response.end('nope')
+  })
+  const port = await listen(server)
+  const dir = tempDir()
+  const manager = new DownloadManager({ log: () => {}, dir })
+  try {
+    const started = manager.start({ url: `http://127.0.0.1:${port}/index.m3u8`, title: 'fMP4 拼接' })
+    assert.equal(started.ok, true)
+    const state = await waitDone(manager, started.id)
+    assert.equal(state.status, 'done', state.error)
+    assert.ok(state.savedPath.endsWith('.mp4'), state.savedPath)
+    assert.equal(fs.readFileSync(state.savedPath, 'utf8'), 'BOX-/init.mp4BOX-/seg0.m4sBOX-/seg1.m4s')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
     await close(server)

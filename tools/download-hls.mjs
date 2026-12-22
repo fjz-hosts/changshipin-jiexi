@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * 把一条 HLS（m3u8）地址下载并合并成一个 .ts 文件。
+ * 把一条 HLS（m3u8）地址下载并合并成一个 .mp4 文件（转封装失败时退回 .ts）。
  *
  * 给「白得资源站」这类采集站 CDN 用：它们的 TLS 握手会随机重置（Node fetch 报 fetch failed），
  * 分片还会伪装成 .jpeg（前面拼几十字节图片头）。这里做三件事：
  *   1. 播放列表 / 分片 / 密钥一律失败重试（指数退避）；
  *   2. 分片并发下载，已下好的分片落盘缓存，可断点续传；
- *   3. 去掉分片前面的伪装图片头，按顺序合并成干净的 MPEG-TS。
+ *   3. 去掉分片前面的伪装图片头，然后用 mux.js 逐片流式转封装成 fMP4，按顺序边转边写盘。
  *
  * 用法（推荐用 Electron 跑，走 Chromium 网络栈，不会被采集站 CDN 反复重置连接）：
  *   desktop\electron\node_modules\electron\dist\electron.exe tools/download-hls.mjs <m3u8 地址> ^
@@ -263,22 +263,75 @@ async function main() {
     clearInterval(progress)
   }
 
-  // 合并：先写 .part，完成后再原子改名
-  const outputPath = path.join(outDir, playlist.map ? `${baseName}.mp4` : `${baseName}.ts`)
-  const partPath = `${outputPath}.part`
-  console.error(`合并 ${total} 个分片 → ${outputPath}`)
-  const stream = fs.createWriteStream(partPath)
-  const write = (chunk) =>
-    new Promise((resolve, reject) => stream.write(chunk, (error) => (error ? reject(error) : resolve())))
-  try {
-    if (mapBuffer) await write(mapBuffer)
-    for (let i = 0; i < total; i += 1) {
-      await write(fs.readFileSync(segPath(i)))
+  // 合并：先写 .part，完成后再原子改名。TS 分片逐片 push + flush 流式转封装成 fMP4（init 段只写一次）
+  const mp4Path = path.join(outDir, `${baseName}.mp4`)
+  const partPath = `${mp4Path}.part`
+  let tsFallback = null
+  console.error(`合并 ${total} 个分片 → ${mp4Path}`)
+  if (playlist.map) {
+    // fMP4 分片本身就是 MP4，按顺序拼起来即可
+    const fd = fs.openSync(partPath, 'w')
+    try {
+      fs.writeSync(fd, mapBuffer)
+      for (let i = 0; i < total; i += 1) fs.writeSync(fd, fs.readFileSync(segPath(i)))
+    } finally {
+      fs.closeSync(fd)
     }
-  } finally {
-    await new Promise((resolve) => stream.end(resolve))
+  } else {
+    const muxjs = require('../desktop/electron/node_modules/mux.js')
+    const fd = fs.openSync(partPath, 'w')
+    let written = 0
+    let inits = 0
+    let events = 0
+    let failed = null
+    try {
+      const transmuxer = new muxjs.mp4.Transmuxer()
+      transmuxer.on('data', (segment) => {
+        events += 1
+        if (segment.initSegment && segment.initSegment.byteLength) {
+          inits += 1
+          if (inits === 1) {
+            const init = Buffer.from(segment.initSegment)
+            fs.writeSync(fd, init)
+            written += init.length
+          }
+        }
+        if (segment.data && segment.data.byteLength) {
+          const data = Buffer.from(segment.data)
+          fs.writeSync(fd, data)
+          written += data.length
+        }
+      })
+      for (let i = 0; i < total; i += 1) {
+        const buffer = stripDisguisedImageHeader(fs.readFileSync(segPath(i)))
+        transmuxer.push(new Uint8Array(buffer))
+        transmuxer.flush()
+      }
+    } catch (error) {
+      failed = error
+    } finally {
+      fs.closeSync(fd)
+    }
+    if (failed || !events || !written) {
+      console.error(`TS 转 MP4 失败${failed ? `（${failed.message}）` : ''}，退回 .ts`)
+      try {
+        fs.rmSync(partPath, { force: true })
+      } catch {
+        /* 忽略 */
+      }
+      tsFallback = path.join(outDir, `${baseName}.ts`)
+      const tsPart = `${tsFallback}.part`
+      const tfd = fs.openSync(tsPart, 'w')
+      try {
+        for (let i = 0; i < total; i += 1) fs.writeSync(tfd, stripDisguisedImageHeader(fs.readFileSync(segPath(i))))
+      } finally {
+        fs.closeSync(tfd)
+      }
+      fs.renameSync(tsPart, tsFallback)
+    }
   }
-  fs.renameSync(partPath, outputPath)
+  const outputPath = tsFallback || mp4Path
+  if (!tsFallback) fs.renameSync(partPath, mp4Path)
   const stat = fs.statSync(outputPath)
   const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1)
   console.log(`已完成：${outputPath}（${(stat.size / 1048576).toFixed(1)} MB，${total} 个分片，耗时 ${elapsed}s）`)

@@ -4,9 +4,10 @@
  * 本地下载（离线观看）。
  *
  * 只处理内置播放器能拿到的原生流：
- *  - HLS（m3u8）：拉取播放列表 → 分片逐个下载 → AES-128 解密 → 合并成一个 .ts / .mp4
+ *  - HLS（m3u8）：拉取播放列表 → 分片逐个下载 → AES-128 解密 → TS 分片用 mux.js 流式转封装成 .mp4
  *  - mp4：直接流式落盘
- * 分片下载不需要 ffmpeg，合并出来的 .ts 用 PotPlayer / VLC 就能播；
+ * 分片下载和转封装都不需要 ffmpeg：TS 分片逐片 push 给 mux.js 转成 fMP4 边转边写盘，整部电影也不占内存；
+ * 万一转封装失败（比如不支持的编码）会自动退回 .ts，至少文件能播。
  * 有 DRM（Widevine / SAMPLE-AES）的流会在开始阶段明确报错，不浪费流量。
  */
 
@@ -109,24 +110,6 @@ function findDownloadedFile(dir, base) {
     if (isSame) return path.join(dir, name)
   }
   return ''
-}
-
-// TS → fMP4 转封装（不依赖 ffmpeg）。失败时返回 null，由调用方退回 .ts。
-function transmuxToMp4(tsBuffer) {
-  try {
-    const muxjs = require('mux.js')
-    const transmuxer = new muxjs.mp4.Transmuxer()
-    const chunks = []
-    transmuxer.on('data', (segment) => {
-      if (segment.initSegment) chunks.push(Buffer.from(segment.initSegment))
-      if (segment.data) chunks.push(Buffer.from(segment.data))
-    })
-    transmuxer.push(tsBuffer)
-    transmuxer.flush()
-    return chunks.length ? Buffer.concat(chunks) : null
-  } catch {
-    return null
-  }
 }
 
 function parseAttributes(text) {
@@ -331,7 +314,7 @@ class DownloadManager {
 
   _clearCache(job) {
     try {
-      fs.rmSync(this._cacheDir(job), { recursive: true, force: true })
+      fs.rmSync(this._cacheDir(job), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
     } catch {
       /* 忽略 */
     }
@@ -428,10 +411,9 @@ class DownloadManager {
         await this._downloadDash(job, job.baseName)
       } else {
         const looksHls = /\.m3u8([?#]|$)/i.test(job.target) || /\/m3u8\//i.test(job.target)
-        if (looksHls) {
-          if (job.mp4) await this._downloadHlsMp4(job, job.baseName)
-          else await this._downloadHls(job, job.baseName)
-        } else await this._downloadFile(job, job.baseName)
+        // HLS 统一输出 .mp4：TS 分片流式转封装，fMP4 分片直接拼接；转不了再退回 .ts
+        if (looksHls) await this._downloadHlsMp4(job, job.baseName)
+        else await this._downloadFile(job, job.baseName)
       }
       if (!job.cancelled) {
         job.state.status = 'done'
@@ -759,25 +741,117 @@ class DownloadManager {
     return { total, bytes, isFmp4, cancelled: false }
   }
 
+  // 分片缓存按顺序拼成一个文件（fMP4 分片需要带上 map.bin；旧缓存里可能还带伪装图片头，顺手清一次）
+  _concatSegments(job, total, filePath, withMap) {
+    const fd = fs.openSync(filePath, 'w')
+    try {
+      const mapPath = path.join(this._cacheDir(job), 'map.bin')
+      if (withMap && fs.existsSync(mapPath)) fs.writeSync(fd, fs.readFileSync(mapPath))
+      for (let index = 0; index < total; index += 1) {
+        if (job.cancelled) break
+        const segmentPath = this._segPath(job, index)
+        if (fs.existsSync(segmentPath)) fs.writeSync(fd, stripDisguisedImageHeader(fs.readFileSync(segmentPath)))
+      }
+    } finally {
+      fs.closeSync(fd)
+    }
+  }
+
+  // TS → fMP4 流式转封装（mux.js，不依赖 ffmpeg）：逐分片 push + flush，边转边写盘。
+  // 每个分片 flush 都会带一次相同的 initSegment（moov），只写第一次；整部电影也不会被读进内存。
+  _transmuxToFile(job, total, filePath) {
+    const fd = fs.openSync(filePath, 'w')
+    let bytes = 0
+    let events = 0
+    let inits = 0
+    try {
+      const muxjs = require('mux.js')
+      const transmuxer = new muxjs.mp4.Transmuxer()
+      transmuxer.on('data', (segment) => {
+        events += 1
+        if (segment.initSegment && segment.initSegment.byteLength) {
+          inits += 1
+          if (inits === 1) {
+            const init = Buffer.from(segment.initSegment)
+            fs.writeSync(fd, init)
+            bytes += init.length
+          }
+        }
+        if (segment.data && segment.data.byteLength) {
+          const data = Buffer.from(segment.data)
+          fs.writeSync(fd, data)
+          bytes += data.length
+        }
+      })
+      for (let index = 0; index < total; index += 1) {
+        if (job.cancelled) return { bytes, events, cancelled: true }
+        const segmentPath = this._segPath(job, index)
+        if (!fs.existsSync(segmentPath)) continue
+        const buffer = stripDisguisedImageHeader(fs.readFileSync(segmentPath))
+        if (!buffer.length) continue
+        transmuxer.push(new Uint8Array(buffer))
+        transmuxer.flush()
+      }
+      return { bytes, events, cancelled: false }
+    } catch (error) {
+      this.log(`[下载] TS 转 MP4 失败：${error?.message || error}`)
+      return { bytes, events, error }
+    } finally {
+      fs.closeSync(fd)
+    }
+  }
+
+  // HLS 统一落地成 .mp4：
+  //  - TS 分片：mux.js 流式转封装成 fMP4（逐片转、边转边写，整部电影也不占内存）
+  //  - fMP4 分片（EXT-X-MAP / .m4s）：本身就是 MP4 分片，按顺序拼起来即可
+  //  - 转封装失败（如不支持的编码）时退回 .ts，至少文件能播
   async _downloadHlsMp4(job, baseName) {
     const { playlist, isFmp4 } = await this._openPlaylist(job)
     const result = await this._cacheSegments(job, playlist, isFmp4)
     if (result.cancelled || job.cancelled) return
 
-    const chunks = []
-    const mapPath = path.join(this._cacheDir(job), 'map.bin')
-    if (fs.existsSync(mapPath)) chunks.push(fs.readFileSync(mapPath))
-    for (let index = 0; index < result.total; index += 1) {
-      const segmentPath = this._segPath(job, index)
-      // 旧版本续传缓存里的分片可能还带伪装图片头，合并前再清一次
-      if (fs.existsSync(segmentPath)) chunks.push(stripDisguisedImageHeader(fs.readFileSync(segmentPath)))
+    const mp4Path = uniquePath(job.dir, baseName, '.mp4')
+    const partPath = `${mp4Path}.part`
+    job.partPath = partPath
+    if (!isFmp4) this.emit(job, { percent: 99, kind: '转封装 MP4' })
+
+    let converted = false
+    if (isFmp4) {
+      this._concatSegments(job, result.total, partPath, true)
+      converted = !job.cancelled && fs.existsSync(partPath) && fs.statSync(partPath).size > 0
+    } else {
+      const output = this._transmuxToFile(job, result.total, partPath)
+      if (output.cancelled) {
+        try {
+          fs.rmSync(partPath, { force: true })
+        } catch {
+          /* 忽略 */
+        }
+        return
+      }
+      converted = !output.error && output.events > 0 && output.bytes > 0
     }
-    const joined = Buffer.concat(chunks)
-    const output = isFmp4 ? joined : transmuxToMp4(joined)
-    if (!output) {
-      // 转封装失败时退回 .ts，至少文件能播
+
+    if (!converted) {
+      try {
+        fs.rmSync(partPath, { force: true })
+      } catch {
+        /* 忽略 */
+      }
       const fallback = uniquePath(job.dir, baseName, '.ts')
-      fs.writeFileSync(fallback, joined)
+      const fallbackPart = `${fallback}.part`
+      job.partPath = fallbackPart
+      this._concatSegments(job, result.total, fallbackPart, isFmp4)
+      if (job.cancelled) {
+        try {
+          fs.rmSync(fallbackPart, { force: true })
+        } catch {
+          /* 忽略 */
+        }
+        return
+      }
+      fs.renameSync(fallbackPart, fallback)
+      job.partPath = ''
       job.state.savedPath = fallback
       job.state.percent = 100
       job.state.kind = 'HLS/TS'
@@ -786,52 +860,13 @@ class DownloadManager {
       this.emit(job)
       return
     }
-    const filePath = uniquePath(job.dir, baseName, '.mp4')
-    const partPath = `${filePath}.part`
-    job.partPath = partPath
-    fs.writeFileSync(partPath, output)
-    fs.renameSync(partPath, filePath)
-    job.state.savedPath = filePath
+
+    fs.renameSync(partPath, mp4Path)
+    job.partPath = ''
+    job.state.savedPath = mp4Path
     job.state.percent = 100
     job.state.kind = 'mp4'
-    this.lastSavedPath = filePath
-    this._clearCache(job)
-    this.emit(job)
-  }
-
-  async _downloadHls(job, baseName) {
-    const { playlist, isFmp4 } = await this._openPlaylist(job)
-    const result = await this._cacheSegments(job, playlist, isFmp4)
-    if (result.cancelled || job.cancelled) return
-
-    const ext = isFmp4 ? '.mp4' : '.ts'
-    const filePath = uniquePath(job.dir, baseName, ext)
-    const partPath = `${filePath}.part`
-    job.partPath = partPath
-    const stream = fs.createWriteStream(partPath)
-    const write = (buffer) =>
-      new Promise((resolve, reject) => {
-        stream.write(buffer, (error) => (error ? reject(error) : resolve()))
-      })
-    try {
-      const mapPath = path.join(this._cacheDir(job), 'map.bin')
-      if (fs.existsSync(mapPath)) await write(fs.readFileSync(mapPath))
-      for (let index = 0; index < result.total; index += 1) {
-        if (job.cancelled) break
-        const segmentPath = this._segPath(job, index)
-        if (fs.existsSync(segmentPath)) await write(stripDisguisedImageHeader(fs.readFileSync(segmentPath)))
-      }
-    } finally {
-      await new Promise((resolve) => stream.end(resolve))
-    }
-    if (job.cancelled) {
-      fs.rmSync(partPath, { force: true })
-      return
-    }
-    fs.renameSync(partPath, filePath)
-    job.state.savedPath = filePath
-    job.state.percent = 100
-    this.lastSavedPath = filePath
+    this.lastSavedPath = mp4Path
     this._clearCache(job)
     this.emit(job)
   }
