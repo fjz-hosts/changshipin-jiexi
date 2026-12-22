@@ -837,6 +837,137 @@ def short_state(c, http_port):
           box(c, '#short-history-legend', 4, badge='right')],
          dim=0.24, crop=hist_crop, width=800)
 
+    # 8) 批量下载：我的 B 站收藏（账号原收藏夹 / 收藏的收藏夹 / 稍后再看）
+    batch_fav = {
+        'ok': True, 'loggedIn': True, 'mid': '546195', 'uname': '老番茄', 'face': '',
+        'vip': True, 'toviewCount': 14, 'warning': '',
+        'folders': [
+            {'kind': 'fav', 'id': '1001', 'title': '默认收藏夹', 'count': 33, 'cover': '', 'private': False, 'group': 'created'},
+            {'kind': 'fav', 'id': '1003', 'title': '学习收藏', 'count': 8, 'cover': '', 'private': True, 'group': 'created'},
+        ],
+        'followed': [
+            {'kind': 'fav', 'id': '2001', 'title': '高燃混剪精选', 'count': 56, 'cover': '', 'owner': '某UP主', 'group': 'collected'},
+        ],
+    }
+    js(c, """(() => {
+      const b = window.__app.getShortBatch();
+      b.loading = false;
+      b.error = '';
+      b.overview = %s;
+      b.space = null;
+      b.spaceLoading = false;
+      b.spaceError = '';
+      b.spaceInput = '';
+      b.source = null;
+      b.list = null;
+      b.selected = new Set();
+      b.itemState = new Map();
+      b.itemError = new Map();
+      b.resolve = { running: false, done: 0, total: 0, failed: 0, current: '' };
+      window.__app.openShortBatch('fav');
+      const view = document.querySelector('#short-batch-view');
+      if (view) {
+        view.scrollTop = 0;
+        view.querySelectorAll('.batch-tip').forEach((x) => { x.style.display = 'none' });
+      }
+      return true;
+    })()""" % json.dumps(batch_fav, ensure_ascii=False), 0.9)
+    batch = rect(c, '#short-batch')
+    batch_crop = None
+    if batch:
+        batch_crop = {'x': batch['x'] - 12, 'y': batch['y'] - 12, 'w': batch['w'] + 24, 'h': batch['h'] + 24}
+    snap(c, 'g-short-batch-fav', 'guide-12-batch-fav',
+         [box(c, '#short-batch-tabs', 1, badge='top'),
+          box(c, '.batch-folder[data-group="created"]', 2),
+          box(c, '.batch-folder[data-group="collected"]', 3),
+          box(c, '.batch-folder[data-group="toview"]', 4)],
+         dim=0.24, crop=batch_crop)
+
+    # 9) 批量下载：UP 主合集 / 系列
+    batch_space = {
+        'ok': True, 'mid': '546195', 'name': '老番茄', 'face': '', 'fans': 20951000, 'uploadsCount': 689,
+        'seasons': [
+            {'type': 'season', 'id': '1903592', 'mid': '546195', 'title': '合集·多人实况', 'count': 23, 'cover': ''},
+        ],
+        'series': [
+            {'type': 'series', 'id': '4684427', 'mid': '546195', 'title': '青春旅行团', 'count': 13, 'cover': ''},
+        ],
+    }
+    js(c, """(() => {
+      const b = window.__app.getShortBatch();
+      b.tab = 'space';
+      b.spaceInput = '546195';
+      b.spaceLoading = false;
+      b.spaceError = '';
+      b.space = %s;
+      b.source = null;
+      b.list = null;
+      window.__app.openShortBatch('space');
+      const view = document.querySelector('#short-batch-view');
+      if (view) {
+        view.scrollTop = 0;
+        view.querySelectorAll('.batch-tip').forEach((x) => { x.style.display = 'none' });
+      }
+      return true;
+    })()""" % json.dumps(batch_space, ensure_ascii=False), 0.9)
+    batch = rect(c, '#short-batch')
+    batch_crop = None
+    if batch:
+        batch_crop = {'x': batch['x'] - 12, 'y': batch['y'] - 12, 'w': batch['w'] + 24, 'h': batch['h'] + 24}
+    snap(c, 'g-short-batch-space', 'guide-12-batch-space',
+         [box(c, '#short-batch-space-input', 1, badge='top'),
+          box(c, '.batch-user', 2),
+          box(c, '.batch-folder[data-type="season"]', 3),
+          box(c, '.batch-folder[data-type="uploads"]', 4)],
+         dim=0.24, crop=batch_crop)
+
+    # 10) 批量下载：合集分集列表（默认全选 → 开始批量下载）
+    batch_items = {
+        'platformName': '哔哩哔哩',
+        'title': '合集·多人实况',
+        'total': 6,
+        'page': 1,
+        'hasMore': False,
+        'invalid': 1,
+        'warning': '',
+        'items': [
+            {'key': 'BV18fhb65EGs', 'platform': 'bilibili', 'platformName': '哔哩哔哩', 'title': '超市里已经……没有人类了……', 'author': '老番茄', 'cover': '', 'duration': 2022, 'views': 5145000, 'url': '', 'qualities': []},
+            {'key': 'BV1WP411s7zL', 'platform': 'bilibili', 'platformName': '哔哩哔哩', 'title': '超市里……未检测到人脸……', 'author': '老番茄', 'cover': '', 'duration': 2633, 'views': 4064000, 'url': '', 'qualities': []},
+            {'key': 'BV1aM4y1R7mK', 'platform': 'bilibili', 'platformName': '哔哩哔哩', 'title': '躲在超市后门拆炸弹的三人', 'author': '老番茄', 'cover': '', 'duration': 1116, 'views': 5840000, 'url': '', 'qualities': []},
+            {'key': 'BV1zK4y1C7Xq', 'platform': 'bilibili', 'platformName': '哔哩哔哩', 'title': '空无一人的商场里只剩我们四个', 'author': '老番茄', 'cover': '', 'duration': 985, 'views': 3620000, 'url': '', 'qualities': []},
+            {'key': 'BV1tN411d7oW', 'platform': 'bilibili', 'platformName': '哔哩哔哩', 'title': '凌晨三点的便利店', 'author': '老番茄', 'cover': '', 'duration': 842, 'views': 2980000, 'url': '', 'qualities': []},
+            {'key': 'BV1cX4y1k7Zr', 'platform': 'bilibili', 'platformName': '哔哩哔哩', 'title': '屋顶上的最后一场直播', 'author': '老番茄', 'cover': '', 'duration': 1320, 'views': 3310000, 'url': '', 'qualities': []},
+        ],
+    }
+    js(c, """(() => {
+      const b = window.__app.getShortBatch();
+      b.tab = 'space';
+      b.source = { platform: 'bilibili', platformName: '哔哩哔哩', type: 'season', id: '1903592', mid: '546195', title: '合集·多人实况' };
+      b.list = %s;
+      b.itemsLoading = false;
+      b.itemsError = '';
+      b.selected = new Set(b.list.items.map((x) => x.key));
+      b.itemState = new Map();
+      b.itemError = new Map();
+      b.resolve = { running: false, done: 0, total: 0, failed: 0, current: '' };
+      window.__app.openShortBatch('space');
+      const view = document.querySelector('#short-batch-view');
+      if (view) view.scrollTop = 0;
+      return true;
+    })()""" % json.dumps(batch_items, ensure_ascii=False), 0.9)
+    batch = rect(c, '#short-batch')
+    batch_crop = None
+    if batch:
+        batch_crop = {'x': batch['x'] - 12, 'y': batch['y'] - 12, 'w': batch['w'] + 24, 'h': batch['h'] + 24}
+    snap(c, 'g-short-batch-items', 'guide-12-batch-items',
+         [box(c, '[data-baction="back"]', 1, badge='top'),
+          box(c, '[data-baction="select-all"]', 2, badge='top'),
+          box(c, '#short-batch-count', 3, badge='top'),
+          box(c, '#short-batch-start', 4, badge='top')],
+         dim=0.24, crop=batch_crop)
+
+    js(c, """(() => { try { window.__app.closeShortBatch(); } catch (e) {} return true })()""", 0.6)
+
 
 # ---------------------------------------------------------------------------
 # F. 音乐

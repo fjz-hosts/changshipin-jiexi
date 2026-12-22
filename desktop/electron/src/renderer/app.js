@@ -136,6 +136,29 @@
     shortWaiters: new Map(),
     shortFinished: new Map(),
     shortHistory: [],
+    shortStage: 'empty',
+    shortBatch: {
+      open: false,
+      tab: 'fav',
+      loading: false,
+      error: '',
+      overview: null,
+      spaceLoading: false,
+      spaceError: '',
+      spaceInput: '',
+      space: null,
+      linkLoading: false,
+      linkError: '',
+      linkInput: '',
+      source: null,
+      list: null,
+      itemsLoading: false,
+      itemsError: '',
+      selected: new Set(),
+      itemState: new Map(),
+      itemError: new Map(),
+      resolve: { running: false, done: 0, total: 0, failed: 0, current: '' },
+    },
     // ---------------- 登录状态提示 ----------------
     authStatus: {},
     loginHinted: new Set(),
@@ -2391,14 +2414,23 @@
   }
 
   function renderShortStage(name) {
+    state.shortStage = name
+    const batchOpen = Boolean(state.shortBatch.open)
     for (const id of ['empty', 'loading', 'error', 'result']) {
       const node = $(`#short-${id}`)
-      if (node) node.hidden = id !== name
+      if (node) node.hidden = batchOpen || id !== name
     }
-    $('#short-panel')?.classList.toggle('has-result', name === 'result')
+    const batch = $('#short-batch')
+    if (batch) batch.hidden = !batchOpen
+    $('#short-panel')?.classList.toggle('has-result', name === 'result' && !batchOpen)
     // 「重新解析」挪到解析栏、和「解析视频」并排；只有解析出结果后才出现
     const reparse = $('#short-reparse')
-    if (reparse) reparse.hidden = name !== 'result'
+    if (reparse) reparse.hidden = batchOpen || name !== 'result'
+    const toggle = $('#short-batch-toggle')
+    if (toggle) {
+      toggle.classList.toggle('active', batchOpen)
+      toggle.textContent = batchOpen ? '返回解析' : '批量下载'
+    }
     updateShortScroll()
   }
 
@@ -2580,6 +2612,774 @@
       if (pending?.catch) pending.catch(() => {})
     } catch {
       /* 记录失败不影响下载 */
+    }
+  }
+
+  // ---------------- 短视频批量下载（收藏夹 / 稍后再看 / UP主合集 / 抖音合集） ----------------
+
+  function formatShortViews(value) {
+    const count = Number(value) || 0
+    if (count >= 100000000) return `${(count / 100000000).toFixed(1)}亿`
+    if (count >= 10000) return `${(count / 10000).toFixed(1)}万`
+    return count > 0 ? String(count) : ''
+  }
+
+  function shortBatchItemMeta(item) {
+    const bits = []
+    if (item.author) bits.push(item.author)
+    if (item.duration) bits.push(formatSeconds(item.duration))
+    const views = formatShortViews(item.views)
+    if (views) bits.push(`${views}播放`)
+    return bits.join(' · ') || '短视频'
+  }
+
+  function openShortBatch(tab = '') {
+    const batch = state.shortBatch
+    batch.open = true
+    if (state.mode !== 'short') switchMode('short')
+    if (state.browserOpen) hideBrowser({ mute: true })
+    if (tab) batch.tab = tab
+    renderShortStage(state.shortStage || 'empty')
+    renderShortBatch()
+    if (batch.tab === 'fav' && !batch.overview && !batch.loading) loadShortBatchOverview()
+    updateShortScroll()
+  }
+
+  function closeShortBatch() {
+    const batch = state.shortBatch
+    if (!batch.open) return
+    batch.open = false
+    renderShortStage(state.shortResult ? 'result' : 'empty')
+  }
+
+  function setShortBatchTab(tab) {
+    const batch = state.shortBatch
+    const next = ['fav', 'space', 'link'].includes(tab) ? tab : 'fav'
+    batch.tab = next
+    if (batch.source) {
+      batch.source = null
+      batch.list = null
+      batch.itemsError = ''
+      batch.itemsLoading = false
+      batch.selected = new Set()
+      batch.itemState = new Map()
+      batch.itemError = new Map()
+      batch.resolve = { running: false, done: 0, total: 0, failed: 0, current: '' }
+    }
+    renderShortBatch()
+    if (next === 'fav' && !batch.overview && !batch.loading) loadShortBatchOverview()
+    updateShortScroll()
+  }
+
+  function renderShortBatch() {
+    const batch = state.shortBatch
+    const view = $('#short-batch-view')
+    if (!view || !batch.open) return
+    $$('.short-batch-tab').forEach((button) => {
+      const active = button.dataset.btab === batch.tab
+      button.classList.toggle('active', active)
+      button.setAttribute('aria-selected', String(active))
+    })
+    if (batch.source) {
+      renderShortBatchItems(view)
+      return
+    }
+    if (batch.tab === 'fav') renderShortBatchFav(view)
+    else if (batch.tab === 'space') renderShortBatchSpace(view)
+    else renderShortBatchLink(view)
+  }
+
+  function renderShortBatchFav(view) {
+    const batch = state.shortBatch
+    if (batch.loading) {
+      view.innerHTML = '<div class="batch-loading"><div class="spinner"></div><span>正在读取 B 站账号的收藏夹…</span></div>'
+      return
+    }
+    const ov = batch.overview
+    if (batch.error || !ov || !ov.ok) {
+      const notLoggedIn = ov && ov.loggedIn === false
+      const message = batch.error || ov?.error || '读取 B 站账号信息失败'
+      view.innerHTML = `
+        <div class="batch-hero">
+          <h3>${notLoggedIn ? '先登录 B 站账号' : '读取收藏夹失败'}</h3>
+          <p>${escapeHtml(message)}</p>
+          <div class="batch-hero-actions">
+            <button class="primary-sm" data-baction="open-login">打开 B 站登录</button>
+            <button class="ghost-sm" data-baction="refresh-overview">登录后刷新</button>
+          </div>
+          <p class="batch-tip">登录只在内置窗口里进行；登录完成后回到这里点「登录后刷新」，就能看到账号里的收藏夹和稍后再看。</p>
+        </div>
+      `
+      return
+    }
+    const folders = Array.isArray(ov.folders) ? ov.folders : []
+    const followed = Array.isArray(ov.followed) ? ov.followed : []
+    const folderRow = (folder, tag = '', group = 'created') => {
+      const meta = [`${Number(folder.count) || 0} 个视频`]
+      if (folder.private) meta.push('私密')
+      if (folder.owner) meta.push(`UP主 ${folder.owner}`)
+      return `
+        <button class="batch-folder" data-baction="open-source" data-platform="bilibili" data-type="fav" data-group="${group}" data-id="${escapeHtml(folder.id)}" data-mid="${escapeHtml(ov.mid)}" data-title="${escapeHtml(folder.title)}">
+          <span class="batch-folder-cover">${folder.cover ? `<img src="${escapeHtml(folder.cover)}" referrerpolicy="no-referrer" loading="lazy" alt="" />` : '收藏'}</span>
+          <span class="batch-folder-main"><b>${escapeHtml(folder.title)}</b><small>${escapeHtml(meta.join(' · '))}</small></span>
+          ${tag ? `<span class="batch-folder-tag">${tag}</span>` : ''}
+          <span class="batch-folder-go">批量下载 ›</span>
+        </button>
+      `
+    }
+    view.innerHTML = `
+      <div class="batch-user">
+        ${ov.face ? `<img src="${escapeHtml(ov.face)}" referrerpolicy="no-referrer" alt="" />` : `<span class="batch-user-face">${escapeHtml((ov.uname || 'B').slice(0, 1))}</span>`}
+        <div class="batch-user-main"><b>${escapeHtml(ov.uname || 'B 站账号')}</b><small>UID ${escapeHtml(ov.mid)}${ov.vip ? ' · 大会员' : ''}</small></div>
+        <button class="mini-btn" data-baction="refresh-overview">刷新</button>
+      </div>
+      ${ov.warning ? `<div class="batch-notice warn"><span>${escapeHtml(ov.warning)}</span></div>` : ''}
+      <div class="batch-section-title">我创建的收藏夹 <small>${folders.length} 个</small></div>
+      <div class="short-batch-list">
+        ${folders.length ? folders.map((folder) => folderRow(folder)).join('') : '<p class="batch-tip">账号里还没有创建的收藏夹。</p>'}
+      </div>
+      ${
+        followed.length
+          ? `<div class="batch-section-title">我收藏的收藏夹 <small>${followed.length} 个</small></div>
+             <div class="short-batch-list">${followed.map((folder) => folderRow(folder, '收藏', 'collected')).join('')}</div>`
+          : ''
+      }
+      <div class="batch-section-title">其他</div>
+      <div class="short-batch-list">
+        <button class="batch-folder" data-baction="open-source" data-platform="bilibili" data-type="toview" data-group="toview" data-id="toview" data-mid="${escapeHtml(ov.mid)}" data-title="稍后再看">
+          <span class="batch-folder-cover">稍后</span>
+          <span class="batch-folder-main"><b>稍后再看</b><small>${Number(ov.toviewCount) || 0} 个视频</small></span>
+          <span class="batch-folder-go">批量下载 ›</span>
+        </button>
+      </div>
+      <p class="batch-tip">点任意收藏夹或稍后再看，会列出里面的全部视频并默认全选，可以取消勾选后加入下载队列；下载时会自动放进以收藏夹 / 合集命名的文件夹。</p>
+    `
+  }
+
+  function renderShortBatchSpace(view) {
+    const batch = state.shortBatch
+    const form = `
+      <div class="batch-form">
+        <input id="short-batch-space-input" type="text" spellcheck="false" autocomplete="off" placeholder="粘贴 UP 主空间链接或 UID，例如 space.bilibili.com/546195 或 546195" value="${escapeHtml(batch.spaceInput || '')}" />
+        <button class="primary-sm" data-baction="space-load" ${batch.spaceLoading ? 'disabled' : ''}>${batch.spaceLoading ? '读取中…' : '读取合集'}</button>
+      </div>
+      <p class="batch-tip">会列出这位 UP 主的「合集」「系列」和全部投稿，可以整组勾选后批量下载。</p>
+    `
+    if (batch.spaceLoading && !batch.space) {
+      view.innerHTML = form + '<div class="batch-loading"><div class="spinner"></div><span>正在读取 UP 主的合集和系列…</span></div>'
+      return
+    }
+    if (batch.spaceError) {
+      view.innerHTML = form + `<div class="batch-notice"><span>${escapeHtml(batch.spaceError)}</span></div>`
+      return
+    }
+    const space = batch.space
+    if (!space) {
+      view.innerHTML =
+        form +
+        '<div class="batch-hero"><h3>按 UP 主批量下载</h3><p>粘贴 UP 主空间链接（space.bilibili.com/123456）或直接填 UID，读取 TA 的合集、系列和投稿。</p></div>'
+      return
+    }
+    const row = (item, tag) => `
+      <button class="batch-folder" data-baction="open-source" data-platform="bilibili" data-type="${item.type}" data-id="${escapeHtml(item.id)}" data-mid="${escapeHtml(item.mid || space.mid)}" data-title="${escapeHtml(item.title)}">
+        <span class="batch-folder-cover">${item.cover ? `<img src="${escapeHtml(item.cover)}" referrerpolicy="no-referrer" loading="lazy" alt="" />` : tag}</span>
+        <span class="batch-folder-main"><b>${escapeHtml(item.title)}</b><small>${Number(item.count) || 0} 个视频</small></span>
+        <span class="batch-folder-tag">${tag}</span>
+        <span class="batch-folder-go">批量下载 ›</span>
+      </button>
+    `
+    const seasons = Array.isArray(space.seasons) ? space.seasons : []
+    const series = Array.isArray(space.series) ? space.series : []
+    view.innerHTML = `
+      ${form}
+      <div class="batch-user">
+        ${space.face ? `<img src="${escapeHtml(space.face)}" referrerpolicy="no-referrer" alt="" />` : `<span class="batch-user-face">${escapeHtml((space.name || 'UP').slice(0, 1))}</span>`}
+        <div class="batch-user-main"><b>${escapeHtml(space.name || `UP主 ${space.mid}`)}</b><small>UID ${escapeHtml(space.mid)}${space.fans ? ` · ${formatShortViews(space.fans)} 粉丝` : ''}</small></div>
+      </div>
+      <div class="batch-section-title">合集和系列 <small>${seasons.length + series.length} 个</small></div>
+      <div class="short-batch-list">
+        ${seasons.map((item) => row(item, '合集')).join('')}
+        ${series.map((item) => row(item, '系列')).join('')}
+        ${seasons.length + series.length ? '' : '<p class="batch-tip">这位 UP 主没有公开的合集或系列，可以直接下载全部投稿。</p>'}
+      </div>
+      <div class="batch-section-title">投稿</div>
+      <div class="short-batch-list">
+        <button class="batch-folder" data-baction="open-source" data-platform="bilibili" data-type="uploads" data-id="${escapeHtml(space.mid)}" data-mid="${escapeHtml(space.mid)}" data-title="${escapeHtml((space.name || 'UP主') + '的投稿')}">
+          <span class="batch-folder-cover">投稿</span>
+          <span class="batch-folder-main"><b>全部投稿</b><small>${Number(space.uploadsCount) > 0 ? `${space.uploadsCount} 个视频` : '按发布时间从新到旧列出'}</small></span>
+          <span class="batch-folder-go">批量下载 ›</span>
+        </button>
+      </div>
+    `
+  }
+
+  function renderShortBatchLink(view) {
+    const batch = state.shortBatch
+    const form = `
+      <div class="batch-form">
+        <input id="short-batch-link-input" type="text" spellcheck="false" autocomplete="off" placeholder="粘贴 B站收藏夹 / 合集 / UP主空间链接，或抖音合集 / 短剧链接" value="${escapeHtml(batch.linkInput || '')}" />
+        <button class="primary-sm" data-baction="link-load" ${batch.linkLoading ? 'disabled' : ''}>${batch.linkLoading ? '读取中…' : '加载列表'}</button>
+      </div>
+      <p class="batch-tip">支持：B站收藏夹（space.bilibili.com/…/favlist?fid=…）、合集 / 系列（space.bilibili.com/…/lists/…）、UP 主空间、合集里的视频链接；抖音合集 / 短剧链接。粘贴后会自动列出全部视频。</p>
+    `
+    if (batch.linkLoading) {
+      view.innerHTML = form + '<div class="batch-loading"><div class="spinner"></div><span>正在识别链接并读取列表…</span></div>'
+      return
+    }
+    if (batch.linkError) {
+      view.innerHTML = form + `<div class="batch-notice"><span>${escapeHtml(batch.linkError)}</span></div>`
+      return
+    }
+    view.innerHTML =
+      form +
+      '<div class="batch-hero"><h3>粘贴链接批量下载</h3><p>把一个收藏夹、合集、UP 主空间或抖音合集链接粘到上面，点「加载列表」就能勾选批量下载。</p></div>'
+  }
+
+  function shortBatchSelectableItems() {
+    const batch = state.shortBatch
+    return (batch.list?.items || []).filter((item) => batch.itemState.get(item.key) !== 'queued')
+  }
+
+  function shortBatchSelectedItems() {
+    const batch = state.shortBatch
+    return shortBatchSelectableItems().filter((item) => batch.selected.has(item.key))
+  }
+
+  function shortBatchItemHtml(item) {
+    const batch = state.shortBatch
+    const status = batch.itemState.get(item.key) || ''
+    const error = batch.itemError.get(item.key) || ''
+    const queued = status === 'queued'
+    const selected = queued || batch.selected.has(item.key)
+    const stateText =
+      status === 'queued' ? '已加入队列' : status === 'resolving' ? '解析中…' : status === 'failed' ? `失败：${error || '解析失败'}` : ''
+    return `
+      <div class="batch-item ${selected ? 'on' : ''} ${queued ? 'queued' : ''} ${status === 'failed' ? 'failed' : ''}" data-baction="toggle-item" data-key="${escapeHtml(item.key)}" title="${escapeHtml(item.title)}">
+        <span class="ep-check">${selected ? '✓' : ''}</span>
+        <span class="batch-cover">${item.cover ? `<img src="${escapeHtml(item.cover)}" referrerpolicy="no-referrer" loading="lazy" alt="" />` : '▶'}</span>
+        <span class="batch-item-main"><b>${escapeHtml(item.title)}</b><small>${escapeHtml(shortBatchItemMeta(item))}</small></span>
+        <span class="batch-item-state ${status}" title="${escapeHtml(error)}">${escapeHtml(stateText)}</span>
+      </div>
+    `
+  }
+
+  function renderShortBatchItems(view) {
+    const batch = state.shortBatch
+    const source = batch.source
+    if (!source) return
+    if (batch.itemsError && !batch.list) {
+      view.innerHTML = `
+        <div class="batch-items-head"><button class="mini-btn" data-baction="back">← 返回</button><div class="batch-items-title"><b>${escapeHtml(source.title || '读取失败')}</b><span>批量下载</span></div></div>
+        <div class="batch-notice">
+          <span>${escapeHtml(batch.itemsError)}</span>
+          <span class="batch-notice-actions">
+            ${source.platform === 'bilibili' ? '<button class="ghost-sm" data-baction="open-login">打开 B 站登录</button>' : ''}
+            <button class="ghost-sm" data-baction="reload-list">重试</button>
+          </span>
+        </div>
+      `
+      return
+    }
+    if (!batch.list) {
+      view.innerHTML = `
+        <div class="batch-items-head"><button class="mini-btn" data-baction="back">← 返回</button><div class="batch-items-title"><b>正在读取列表…</b><span>${escapeHtml(source.title || '')}</span></div></div>
+        <div class="batch-loading"><div class="spinner"></div><span>正在读取视频列表…</span></div>
+      `
+      return
+    }
+    const list = batch.list
+    const items = list?.items || []
+    const selected = shortBatchSelectedItems()
+    const selectable = shortBatchSelectableItems()
+    const run = batch.resolve
+    const progress = run.running
+      ? `正在解析 ${run.done}/${run.total}${run.current ? ` · ${run.current}` : ''}`
+      : run.total
+        ? run.failed
+          ? `已加入 ${run.total - run.failed} 个，${run.failed} 个失败（可重新开始重试）`
+          : `已全部加入下载队列（${run.total} 个）`
+        : ''
+    view.innerHTML = `
+      <div class="batch-items-head">
+        <button class="mini-btn" data-baction="back">← 返回</button>
+        <div class="batch-items-title">
+          <b>${escapeHtml(list.title || source.title || '批量下载')}</b>
+          <span>已加载 ${items.length} / 共 ${Number(list.total) || items.length} 个视频${list.invalid ? ` · 已跳过 ${list.invalid} 个失效视频` : ''}</span>
+        </div>
+      </div>
+      ${list.warning ? `<div class="batch-notice warn"><span>${escapeHtml(list.warning)}</span></div>` : ''}
+      <div class="batch-toolbar">
+        <button class="mini-btn" data-baction="select-all">全选</button>
+        <button class="mini-btn" data-baction="select-none">全不选</button>
+        <span class="batch-count" id="short-batch-count">已选 ${selected.length} / ${selectable.length}</span>
+        <span class="batch-progress" id="short-batch-progress">${escapeHtml(progress)}</span>
+        <button class="primary-sm" id="short-batch-start" data-baction="start-download" ${selected.length && !run.running ? '' : 'disabled'}>开始批量下载${selected.length ? `（${selected.length}）` : ''}</button>
+      </div>
+      <div class="batch-items" id="short-batch-items">${items.map((item) => shortBatchItemHtml(item)).join('')}</div>
+      ${
+        list.hasMore
+          ? `<div class="batch-more"><button class="ghost-sm" data-baction="load-more" ${batch.itemsLoading ? 'disabled' : ''}>${batch.itemsLoading ? '正在加载…' : `加载更多（还剩约 ${Math.max(0, (Number(list.total) || items.length) - items.length)} 个）`}</button></div>`
+          : ''
+      }
+    `
+  }
+
+  function updateShortBatchItemNode(item) {
+    const batch = state.shortBatch
+    const node = Array.from(document.querySelectorAll('#short-batch-items .batch-item')).find(
+      (element) => element.dataset.key === item.key,
+    )
+    if (!node) return
+    const status = batch.itemState.get(item.key) || ''
+    const error = batch.itemError.get(item.key) || ''
+    const queued = status === 'queued'
+    const selected = queued || batch.selected.has(item.key)
+    node.classList.toggle('on', selected)
+    node.classList.toggle('queued', queued)
+    node.classList.toggle('failed', status === 'failed')
+    const check = node.querySelector('.ep-check')
+    if (check) check.textContent = selected ? '✓' : ''
+    const stateNode = node.querySelector('.batch-item-state')
+    if (stateNode) {
+      stateNode.className = `batch-item-state ${status}`
+      stateNode.textContent =
+        status === 'queued' ? '已加入队列' : status === 'resolving' ? '解析中…' : status === 'failed' ? `失败：${error || '解析失败'}` : ''
+      stateNode.title = error
+    }
+  }
+
+  function updateShortBatchCount() {
+    const batch = state.shortBatch
+    const selected = shortBatchSelectedItems()
+    const selectable = shortBatchSelectableItems()
+    const count = $('#short-batch-count')
+    if (count) count.textContent = `已选 ${selected.length} / ${selectable.length}`
+    const button = $('#short-batch-start')
+    if (button) {
+      button.disabled = !selected.length || batch.resolve.running
+      button.textContent = `开始批量下载${selected.length ? `（${selected.length}）` : ''}`
+    }
+  }
+
+  function updateShortBatchProgress() {
+    const progress = $('#short-batch-progress')
+    if (!progress) return
+    const run = state.shortBatch.resolve
+    if (run.running) progress.textContent = `正在解析 ${run.done}/${run.total}${run.current ? ` · ${run.current}` : ''}`
+    else if (run.total) {
+      progress.textContent = run.failed
+        ? `已加入 ${run.total - run.failed} 个，${run.failed} 个失败（可重新开始重试）`
+        : `已全部加入下载队列（${run.total} 个）`
+    } else progress.textContent = ''
+  }
+
+  function toggleShortBatchItem(key) {
+    const batch = state.shortBatch
+    const item = batch.list?.items?.find((entry) => entry.key === key)
+    if (!item) return
+    if (batch.itemState.get(key) === 'queued') {
+      toast('这条已经加入下载队列了')
+      return
+    }
+    if (batch.selected.has(key)) batch.selected.delete(key)
+    else batch.selected.add(key)
+    updateShortBatchItemNode(item)
+    updateShortBatchCount()
+  }
+
+  async function loadShortBatchOverview() {
+    const batch = state.shortBatch
+    batch.loading = true
+    batch.error = ''
+    renderShortBatch()
+    let result = null
+    try {
+      result = await window.desktop.shortBatchOverview({ platform: 'bilibili' })
+    } catch (error) {
+      result = { ok: false, error: String(error?.message || error) }
+    }
+    batch.loading = false
+    batch.overview = result || { ok: false, error: '读取失败' }
+    renderShortBatch()
+  }
+
+  async function loadShortBatchSpace() {
+    const batch = state.shortBatch
+    const input = ($('#short-batch-space-input')?.value ?? batch.spaceInput ?? '').trim()
+    batch.spaceInput = input
+    if (!input) {
+      toast('先粘贴 UP 主空间链接或 UID', 'warn')
+      return
+    }
+    batch.spaceLoading = true
+    batch.spaceError = ''
+    batch.space = null
+    renderShortBatch()
+    let result = null
+    try {
+      result = await window.desktop.shortBatchSpace({ input })
+    } catch (error) {
+      result = { ok: false, error: String(error?.message || error) }
+    }
+    batch.spaceLoading = false
+    if (!result?.ok) {
+      batch.spaceError = result?.error || '读取 UP 主信息失败'
+      renderShortBatch()
+      return
+    }
+    batch.space = result
+    renderShortBatch()
+  }
+
+  async function loadShortBatchLink() {
+    const batch = state.shortBatch
+    const input = ($('#short-batch-link-input')?.value ?? batch.linkInput ?? '').trim()
+    batch.linkInput = input
+    if (!input) {
+      toast('先粘贴要批量下载的链接', 'warn')
+      return
+    }
+    batch.linkLoading = true
+    batch.linkError = ''
+    renderShortBatch()
+    let result = null
+    try {
+      result = await window.desktop.shortBatchParseUrl({ url: input })
+    } catch (error) {
+      result = { ok: false, error: String(error?.message || error) }
+    }
+    batch.linkLoading = false
+    if (!result?.ok) {
+      batch.linkError = result?.error || '解析链接失败'
+      renderShortBatch()
+      return
+    }
+    if (result.kind === 'space') {
+      batch.tab = 'space'
+      batch.spaceInput = result.mid
+      batch.space = null
+      batch.spaceError = ''
+      renderShortBatch()
+      loadShortBatchSpace()
+      return
+    }
+    if (result.kind === 'source') {
+      openShortBatchSource(result.source, { keepTab: true })
+      return
+    }
+    if (result.kind === 'resolved' && result.result) {
+      const resolved = result.result
+      const episodes = Array.isArray(resolved.episodes) ? resolved.episodes : []
+      if (!episodes.length) {
+        batch.linkError = '没有可批量下载的分集'
+        renderShortBatch()
+        return
+      }
+      const items = episodes.map((episode, index) => ({
+        key: `ep-${index}-${String(episode.bvid || index).replace(/[^0-9A-Za-z_-]/g, '')}`,
+        platform: resolved.platformKey || resolved.platform || 'short',
+        platformName: resolved.platformName || '短视频',
+        title: episode.title || episode.label || `第${index + 1}集`,
+        author: resolved.author || '',
+        cover: episode.cover || resolved.cover || '',
+        duration: 0,
+        views: 0,
+        url: episode.url || resolved.pageUrl || '',
+        qualities: episode.qualities || [],
+      }))
+      batch.source = { platform: resolved.platformKey || resolved.platform || 'short', type: 'resolved', title: resolved.seriesTitle || resolved.title || '合集' }
+      batch.list = {
+        platformName: resolved.platformName || '短视频',
+        title: resolved.seriesTitle || resolved.title || '合集',
+        total: items.length,
+        items,
+        hasMore: false,
+        invalid: 0,
+        warning: '',
+      }
+      batch.selected = new Set(items.map((item) => item.key))
+      batch.itemState = new Map()
+      batch.itemError = new Map()
+      batch.itemsError = ''
+      batch.resolve = { running: false, done: 0, total: 0, failed: 0, current: '' }
+      renderShortBatch()
+      return
+    }
+    batch.linkError = '没有识别出这个链接里的合集 / 收藏夹信息'
+    renderShortBatch()
+  }
+
+  function openShortBatchSource(source, options = {}) {
+    const batch = state.shortBatch
+    batch.source = { ...source }
+    batch.list = null
+    batch.itemsError = ''
+    batch.itemsLoading = false
+    batch.selected = new Set()
+    batch.itemState = new Map()
+    batch.itemError = new Map()
+    batch.resolve = { running: false, done: 0, total: 0, failed: 0, current: '' }
+    if (!options.keepTab) batch.tab = source.platform === 'douyin' ? 'link' : ['season', 'series', 'uploads'].includes(source.type) ? 'space' : 'fav'
+    renderShortBatch()
+    loadShortBatchList({ reset: true, page: 1 })
+  }
+
+  function backFromShortBatchSource() {
+    const batch = state.shortBatch
+    batch.source = null
+    batch.list = null
+    batch.itemsError = ''
+    batch.itemsLoading = false
+    batch.selected = new Set()
+    batch.itemState = new Map()
+    batch.itemError = new Map()
+    batch.resolve = { running: false, done: 0, total: 0, failed: 0, current: '' }
+    batch.loadToken = (batch.loadToken || 0) + 1
+    renderShortBatch()
+    if (batch.tab === 'fav' && !batch.overview && !batch.loading) loadShortBatchOverview()
+  }
+
+  async function loadShortBatchList({ reset = false, page = 1 } = {}) {
+    const batch = state.shortBatch
+    const source = batch.source
+    if (!source) return
+    if (batch.itemsLoading && !reset) return
+    const token = (batch.loadToken || 0) + 1
+    batch.loadToken = token
+    batch.itemsLoading = true
+    if (reset) {
+      batch.itemsError = ''
+      batch.list = null
+      batch.selected = new Set()
+      batch.itemState = new Map()
+      batch.itemError = new Map()
+    }
+    renderShortBatch()
+    let result = null
+    try {
+      result = await window.desktop.shortBatchList({ source, page })
+    } catch (error) {
+      result = { ok: false, error: String(error?.message || error) }
+    }
+    if (batch.loadToken !== token || batch.source !== source) return
+    batch.itemsLoading = false
+    if (!result?.ok) {
+      batch.itemsError = result?.error || '读取列表失败'
+      renderShortBatch()
+      return
+    }
+    const prevItems = reset ? [] : batch.list?.items || []
+    const existingKeys = new Set(prevItems.map((item) => item.key))
+    const incoming = (result.items || []).filter((item) => !existingKeys.has(item.key))
+    const merged = [...prevItems, ...incoming]
+    const previous = reset ? null : batch.list
+    batch.list = {
+      platformName: result.platformName || previous?.platformName || (source.platform === 'douyin' ? '抖音' : '哔哩哔哩'),
+      title: result.sourceTitle || previous?.title || source.title || '批量下载',
+      total: Math.max(Number(result.total) || 0, merged.length),
+      page: Number(result.page) || page,
+      hasMore: Boolean(result.hasMore),
+      invalid: (previous?.invalid || 0) + (Number(result.invalid) || 0),
+      warning: result.warning || '',
+      items: merged,
+    }
+    if (reset) {
+      batch.selected = new Set(merged.map((item) => item.key))
+      batch.resolve = { running: false, done: 0, total: 0, failed: 0, current: '' }
+    } else {
+      for (const item of incoming) batch.selected.add(item.key)
+    }
+    batch.itemsError = ''
+    renderShortBatch()
+  }
+
+  async function resolveShortBatchDownload(item) {
+    if (Array.isArray(item.qualities) && item.qualities.length) {
+      const payload = shortDownloadPayload(item.qualities[0])
+      if (!payload.url && !payload.dash) return { ok: false, error: '没有可下载的地址' }
+      return {
+        ok: true,
+        url: payload.url,
+        dash: payload.dash,
+        referer: item.platform === 'douyin' ? 'https://www.douyin.com/' : '',
+        cookie: '',
+      }
+    }
+    const platformKey = item.platform || ''
+    if (platformKey === 'douyin') return { ok: false, error: '该集没有返回直链（可能需要登录/付费）' }
+    let result = null
+    if (platformKey === 'bilibili') {
+      try {
+        result = await window.desktop.shortBatchResolve({ platform: 'bilibili', bvid: item.bvid, aid: item.aid })
+      } catch (error) {
+        result = { ok: false, error: String(error?.message || error) }
+      }
+      if (!result?.ok || !result.qualities?.length) return { ok: false, error: result?.error || 'B 站解析失败' }
+    } else {
+      if (!isHttpUrl(item.url)) return { ok: false, error: '缺少视频链接' }
+      try {
+        result = await window.desktop.shortResolve({ url: item.url })
+      } catch (error) {
+        result = { ok: false, error: String(error?.message || error) }
+      }
+      const quality = result?.qualities?.[0] || result?.episodes?.find((episode) => episode.qualities?.length)?.qualities?.[0]
+      if (!result?.ok || !quality) return { ok: false, error: result?.error || '没有拿到清晰度' }
+      result = { ...result, qualities: [quality] }
+    }
+    const payload = shortDownloadPayload(result.qualities[0])
+    if (!payload.url && !payload.dash) return { ok: false, error: '没有可下载的地址' }
+    return {
+      ok: true,
+      url: payload.url,
+      dash: payload.dash,
+      referer: result.referer || (platformKey === 'bilibili' ? 'https://www.bilibili.com/' : ''),
+      cookie: result.cookie || '',
+    }
+  }
+
+  async function startShortBatchDownload() {
+    const batch = state.shortBatch
+    const list = batch.list
+    const source = batch.source
+    if (!list || !source || batch.resolve.running) return
+    const pending = shortBatchSelectedItems().filter((item) => batch.itemState.get(item.key) !== 'queued')
+    if (!pending.length) {
+      toast('选中的视频已经全部加入下载队列了', 'ok')
+      return
+    }
+    const run = { running: true, done: 0, total: pending.length, failed: 0, current: '' }
+    batch.resolve = run
+    const itemState = batch.itemState
+    const itemError = batch.itemError
+    const subdir = String(list.title || source.title || '批量下载').trim() || '批量下载'
+    const platformName = list.platformName || (source.platform === 'douyin' ? '抖音' : '哔哩哔哩')
+    let added = 0
+    let failed = 0
+    let cursor = 0
+    updateShortBatchProgress()
+    updateShortBatchCount()
+    const refreshItem = (item) => {
+      if (batch.list !== list) return
+      updateShortBatchItemNode(item)
+      if (batch.resolve === run) updateShortBatchProgress()
+    }
+    const worker = async () => {
+      for (;;) {
+        const index = cursor
+        cursor += 1
+        if (index >= pending.length) return
+        const item = pending[index]
+        itemState.set(item.key, 'resolving')
+        itemError.delete(item.key)
+        run.current = item.title || ''
+        refreshItem(item)
+        const payload = await resolveShortBatchDownload(item)
+        if (!payload.ok) {
+          itemState.set(item.key, 'failed')
+          itemError.set(item.key, payload.error || '解析失败')
+          failed += 1
+          run.failed += 1
+          run.done += 1
+          refreshItem(item)
+          continue
+        }
+        const queued = enqueueShortDownload({
+          title: item.title || '视频',
+          url: payload.url,
+          dash: payload.dash,
+          referer: payload.referer,
+          cookie: payload.cookie,
+          subdir,
+          platform: platformName,
+        })
+        if (queued) {
+          itemState.set(item.key, 'queued')
+          itemError.delete(item.key)
+          added += 1
+          processShortQueue()
+        } else {
+          itemState.set(item.key, 'failed')
+          itemError.set(item.key, '加入下载队列失败')
+          failed += 1
+          run.failed += 1
+        }
+        run.done += 1
+        refreshItem(item)
+      }
+    }
+    try {
+      await Promise.all([worker(), worker(), worker()])
+    } finally {
+      run.running = false
+      run.current = ''
+      if (batch.resolve === run) {
+        updateShortBatchProgress()
+        updateShortBatchCount()
+      }
+      if (batch.list === list && batch.open) renderShortBatch()
+      toast(
+        added ? `已加入 ${added} 个下载任务${failed ? `，${failed} 个失败` : ''}` : `没有加入下载任务${failed ? `（${failed} 个解析失败）` : ''}`,
+        added ? 'ok' : 'warn',
+        5000,
+      )
+    }
+  }
+
+  function onShortBatchClick(event) {
+    const tabButton = event.target.closest('[data-btab]')
+    if (tabButton) {
+      setShortBatchTab(tabButton.dataset.btab)
+      return
+    }
+    const actionButton = event.target.closest('[data-baction]')
+    if (!actionButton) return
+    const action = actionButton.dataset.baction
+    const batch = state.shortBatch
+    if (action === 'refresh-overview') loadShortBatchOverview()
+    else if (action === 'open-login') {
+      openBrowser('bilibili')
+      toast('已打开 B 站：登录后回到这里点「登录后刷新」', 'ok', 5000)
+    } else if (action === 'space-load') loadShortBatchSpace()
+    else if (action === 'link-load') loadShortBatchLink()
+    else if (action === 'open-source') {
+      openShortBatchSource({
+        platform: actionButton.dataset.platform || 'bilibili',
+        platformName: actionButton.dataset.platform === 'douyin' ? '抖音' : '哔哩哔哩',
+        type: actionButton.dataset.type || 'fav',
+        id: actionButton.dataset.id || '',
+        mid: actionButton.dataset.mid || actionButton.dataset.id || '',
+        title: actionButton.dataset.title || '',
+      })
+    } else if (action === 'back') backFromShortBatchSource()
+    else if (action === 'reload-list') loadShortBatchList({ reset: true, page: 1 })
+    else if (action === 'load-more') loadShortBatchList({ reset: false, page: (Number(batch.list?.page) || 1) + 1 })
+    else if (action === 'select-all') {
+      batch.selected = new Set(shortBatchSelectableItems().map((item) => item.key))
+      renderShortBatch()
+    } else if (action === 'select-none') {
+      batch.selected = new Set()
+      renderShortBatch()
+    } else if (action === 'start-download') startShortBatchDownload()
+    else if (action === 'toggle-item') {
+      const row = event.target.closest('.batch-item')
+      if (row) toggleShortBatchItem(row.dataset.key)
+    }
+  }
+
+  function onShortBatchInput(event) {
+    const target = event.target
+    if (target.id === 'short-batch-space-input') state.shortBatch.spaceInput = target.value
+    else if (target.id === 'short-batch-link-input') state.shortBatch.linkInput = target.value
+  }
+
+  function onShortBatchKeydown(event) {
+    if (event.key !== 'Enter') return
+    if (event.target.id === 'short-batch-space-input') {
+      event.preventDefault()
+      loadShortBatchSpace()
+    } else if (event.target.id === 'short-batch-link-input') {
+      event.preventDefault()
+      loadShortBatchLink()
     }
   }
 
@@ -2969,6 +3769,7 @@
     }
     if (state.mode !== 'short') switchMode('short')
     if (state.browserOpen) hideBrowser({ mute: true })
+    if (state.shortBatch.open) closeShortBatch()
     warnIfNeedsLogin(key, 'short')
     $('#short-url-input').value = target
     updateShortBadge()
@@ -4600,6 +5401,15 @@
       else window.desktop.openExternal(url)
     })
     $('#short-reparse').addEventListener('click', () => resolveShortVideo())
+    // 批量下载面板（收藏夹 / 稍后再看 / UP主合集 / 抖音合集）
+    $('#short-batch-toggle').addEventListener('click', () => {
+      if (state.shortBatch.open) closeShortBatch()
+      else openShortBatch()
+    })
+    $('#short-batch-close').addEventListener('click', () => closeShortBatch())
+    $('#short-batch').addEventListener('click', onShortBatchClick)
+    $('#short-batch').addEventListener('input', onShortBatchInput)
+    $('#short-batch').addEventListener('keydown', onShortBatchKeydown)
     $('#short-error-retry').addEventListener('click', () => resolveShortVideo())
     $('#short-error-open').addEventListener('click', () => {
       const url = normalizeUrlText($('#short-url-input').value)
@@ -5714,6 +6524,9 @@
     renderShortQueue,
     renderShortResult,
     removeShortDownloadRecord,
+    openShortBatch: (tab) => openShortBatch(tab),
+    closeShortBatch: () => closeShortBatch(),
+    getShortBatch: () => state.shortBatch,
     openChangelog,
     maybeShowWhatsNew,
     showError,

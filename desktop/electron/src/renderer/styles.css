@@ -3368,6 +3368,558 @@ body.cinema .video-view video {
   font-size: 10.5px;
 }
 
+/* 短视频 · 批量下载（B站收藏夹 / 稍后再看 / UP主合集 / 抖音合集） */
+.short-parse-row {
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+}
+
+.short-parse-row .short-batch-toggle {
+  height: 46px;
+  padding: 0 16px;
+  border-radius: 12px;
+  white-space: nowrap;
+}
+
+.short-batch-toggle.active {
+  border-color: rgba(55, 224, 139, 0.5);
+  background: rgba(55, 224, 139, 0.12);
+  color: var(--text);
+}
+
+.short-batch {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+}
+
+.short-batch-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.short-batch-title {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.short-batch-title b {
+  flex: none;
+  font-size: 16px;
+  letter-spacing: 0.3px;
+}
+
+.short-batch-title span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--faint);
+}
+
+.short-batch-tabs {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.short-batch-tab {
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.short-batch-tab:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.short-batch-tab.active {
+  border-color: rgba(55, 224, 139, 0.5);
+  background: rgba(55, 224, 139, 0.12);
+  color: var(--text);
+}
+
+.short-batch-view {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.batch-hero {
+  flex: 1;
+  min-height: 280px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 26px 20px;
+  text-align: center;
+}
+
+.batch-hero h3 {
+  margin: 0;
+  font-size: 16px;
+  letter-spacing: 0.3px;
+}
+
+.batch-hero p {
+  max-width: 560px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.8;
+  color: var(--muted);
+}
+
+.batch-hero .batch-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.batch-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 30px 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.batch-loading .spinner {
+  width: 20px;
+  height: 20px;
+}
+
+.batch-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 100, 112, 0.32);
+  border-left: 3px solid var(--danger);
+  border-radius: 9px;
+  background: rgba(255, 100, 112, 0.07);
+  font-size: 12px;
+  line-height: 1.7;
+  color: rgba(255, 190, 196, 0.95);
+}
+
+.batch-notice.warn {
+  border-color: rgba(255, 196, 92, 0.3);
+  border-left-color: var(--warn);
+  background: rgba(255, 196, 92, 0.06);
+  color: rgba(255, 220, 160, 0.92);
+}
+
+.batch-notice .batch-notice-actions {
+  flex: none;
+  display: flex;
+  gap: 6px;
+}
+
+.batch-form {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.batch-form input {
+  flex: 1;
+  min-width: 0;
+  height: 38px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.batch-form input:focus {
+  border-color: rgba(55, 224, 139, 0.55);
+}
+
+.batch-form input::placeholder {
+  color: var(--faint);
+}
+
+.batch-tip {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.75;
+  color: var(--faint);
+}
+
+.batch-user {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.028);
+}
+
+.batch-user img,
+.batch-user .batch-user-face {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: grid;
+  place-items: center;
+  background: rgba(41, 186, 255, 0.16);
+  color: var(--accent-2);
+  font-weight: 700;
+}
+
+.batch-user-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.batch-user-main b {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-user-main small {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.batch-section-title {
+  flex: none;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 2px 0 -4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.batch-section-title small {
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.short-batch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.batch-folder {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.026);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.batch-folder:hover {
+  border-color: rgba(55, 224, 139, 0.42);
+  background: rgba(55, 224, 139, 0.07);
+}
+
+.batch-folder-cover {
+  flex: none;
+  width: 64px;
+  height: 36px;
+  border-radius: 7px;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.batch-folder-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.batch-folder-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.batch-folder-main b {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-folder-main small {
+  font-size: 11px;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-folder-tag {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(41, 186, 255, 0.13);
+  color: var(--accent-2);
+  font-size: 10px;
+}
+
+.batch-folder-go {
+  flex: none;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.batch-folder:hover .batch-folder-go {
+  color: var(--accent);
+}
+
+.batch-items-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.batch-items-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.batch-items-title b {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-items-title span {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.batch-toolbar {
+  flex: none;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  background: color-mix(in srgb, var(--bg-soft) 88%, transparent);
+  backdrop-filter: blur(8px);
+}
+
+.batch-toolbar .primary-sm:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.batch-count {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.batch-progress {
+  flex: 1;
+  min-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--faint);
+}
+
+.batch-items {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.batch-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.024);
+  color: var(--muted);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.batch-item:hover {
+  border-color: var(--line-strong);
+}
+
+.batch-item.on {
+  border-color: rgba(55, 224, 139, 0.42);
+  background: rgba(55, 224, 139, 0.08);
+  color: var(--text);
+}
+
+.batch-item.queued {
+  border-color: rgba(41, 186, 255, 0.32);
+  cursor: default;
+}
+
+.batch-item.failed {
+  border-color: rgba(255, 100, 112, 0.45);
+}
+
+.batch-item .ep-check {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  font-size: 10px;
+  color: #04140c;
+  background: transparent;
+}
+
+.batch-item.on .ep-check {
+  border-color: transparent;
+  background: var(--accent);
+}
+
+.batch-item.queued .ep-check {
+  background: var(--accent-2);
+}
+
+.batch-cover {
+  flex: none;
+  width: 72px;
+  height: 42px;
+  border-radius: 6px;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--faint);
+  font-size: 12px;
+}
+
+.batch-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.batch-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.batch-item-main b {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-item-main small {
+  font-size: 11px;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-item-state {
+  flex: none;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.batch-item-state.resolving {
+  color: var(--accent);
+}
+
+.batch-item-state.queued {
+  color: var(--accent-2);
+}
+
+.batch-item-state.failed {
+  color: var(--danger);
+}
+
+.batch-more {
+  display: flex;
+  justify-content: center;
+  padding: 4px 0 8px;
+}
+
 .short-side {
   min-height: 0;
   display: flex;

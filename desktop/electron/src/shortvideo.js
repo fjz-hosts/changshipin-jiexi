@@ -504,13 +504,18 @@ const BILI_MIXIN_TAB = [
   59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
 ]
 
+let biliMixinCache = { key: '', at: 0 }
+
 async function biliMixinKey() {
+  if (biliMixinCache.key && Date.now() - biliMixinCache.at < 10 * 60 * 1000) return biliMixinCache.key
   const result = await fetchJson('https://api.bilibili.com/x/web-interface/nav')
   const imgUrl = result.json?.data?.wbi_img?.img_url || ''
   const subUrl = result.json?.data?.wbi_img?.sub_url || ''
   const pick = (value) => String(value).split('/').pop().split('.')[0]
   const raw = pick(imgUrl) + pick(subUrl)
-  return BILI_MIXIN_TAB.map((index) => raw[index] || '').join('').slice(0, 32)
+  const key = BILI_MIXIN_TAB.map((index) => raw[index] || '').join('').slice(0, 32)
+  if (key.length === 32) biliMixinCache = { key, at: Date.now() }
+  return key
 }
 
 async function biliSignedQuery(params) {
@@ -855,6 +860,672 @@ async function resolveBilibili(rawUrl, { cookie = '' } = {}) {
     seriesTitle: clean(data.title, 80),
     login,
     note: qualityNote,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 批量下载：B 站收藏夹 / 稍后再看 / UP 主合集和系列 / 投稿 / 抖音合集
+// ---------------------------------------------------------------------------
+
+const BILI_FAV_PAGE_SIZE = 20
+const BILI_ARCHIVE_PAGE_SIZE = 30
+const BILI_UPLOAD_PAGE_SIZE = 30
+const BATCH_MAX_MIX_ITEMS = 200
+
+function biliCoverUrl(raw) {
+  return String(raw || '').trim().replace(/^http:\/\//i, 'https://')
+}
+
+function parseDurationText(raw) {
+  const text = String(raw || '').trim()
+  if (!text) return 0
+  if (!/^\d+(?::\d+){1,2}$/.test(text)) return Number(text) || 0
+  return text
+    .split(':')
+    .map(Number)
+    .reduce((total, part) => total * 60 + part, 0)
+}
+
+function biliVideoItem(raw = {}) {
+  const bvid = String(raw.bvid || '')
+  if (!bvid) return null
+  const title = clean(raw.title || '', 160) || bvid
+  if (title === '已失效视频') return null
+  return {
+    key: bvid,
+    platform: 'bilibili',
+    platformName: '哔哩哔哩',
+    bvid,
+    aid: Number(raw.aid || raw.id) || 0,
+    title,
+    author: clean(raw.author || raw.upper?.name || raw.owner?.name || '', 40),
+    cover: biliCoverUrl(raw.pic || raw.cover || ''),
+    duration: Math.max(0, Math.round(Number(parseDurationText(raw.duration || raw.length)) || 0)),
+    views: Number(raw.stat?.view ?? raw.play ?? raw.cnt_info?.play ?? 0) || 0,
+    url: `https://www.bilibili.com/video/${bvid}`,
+  }
+}
+
+// 从「UP 主空间链接 / UID」输入里提取数字 UID
+function biliMidFromInput(input) {
+  const text = String(input || '').trim()
+  if (/^\d{3,20}$/.test(text)) return text
+  const matched = text.match(/space\.bilibili\.com\/(\d{3,20})/i) || text.match(/[?&]mid=(\d{3,20})/i)
+  return matched ? matched[1] : ''
+}
+
+// 读取当前登录 B 站账号的收藏夹列表（我创建的 + 我收藏的）和稍后再看数量
+async function biliBatchOverview({ cookie = '' } = {}) {
+  const nav = await fetchJson('https://api.bilibili.com/x/web-interface/nav', { headers: biliHeaders(cookie) })
+  const data = nav.json?.data
+  if (!data) return { ok: false, loggedIn: false, error: 'B 站账号接口请求失败，请检查网络后重试' }
+  if (!data.isLogin || !data.mid) {
+    return { ok: false, loggedIn: false, error: '需要先在客户端内置窗口登录 B 站账号（点 B 站平台卡片登录后回来刷新）' }
+  }
+  const mid = String(data.mid)
+  const headers = biliHeaders(cookie)
+  const folders = []
+  let warning = ''
+  try {
+    const created = await fetchJson(`https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=${mid}`, { headers })
+    if (created.json?.code === 0) {
+      for (const item of created.json?.data?.list || []) {
+        const id = String(item.id ?? item.fid ?? '')
+        if (!id) continue
+        folders.push({
+          kind: 'fav',
+          id,
+          title: clean(item.title || '未命名收藏夹', 80),
+          count: Number(item.media_count) || 0,
+          cover: biliCoverUrl(item.cover || ''),
+          private: Number(item.attr) === 1,
+          group: 'created',
+        })
+      }
+    } else {
+      warning = created.json?.message || '读取我创建的收藏夹失败'
+    }
+  } catch {
+    warning = '读取我创建的收藏夹失败'
+  }
+  const followed = []
+  try {
+    const resp = await fetchJson(`https://api.bilibili.com/x/v3/fav/folder/collected/list?up_mid=${mid}&pn=1&ps=50&platform=web`, { headers })
+    if (resp.json?.code === 0) {
+      for (const item of resp.json?.data?.list || []) {
+        const id = String(item.id ?? item.fid ?? '')
+        if (!id) continue
+        followed.push({
+          kind: 'fav',
+          id,
+          title: clean(item.title || '未命名收藏夹', 80),
+          count: Number(item.media_count) || 0,
+          cover: biliCoverUrl(item.cover || ''),
+          owner: clean(item.upper?.name || '', 40),
+          group: 'collected',
+        })
+      }
+    }
+  } catch {
+    /* 我收藏的收藏夹拿不到不影响其它来源 */
+  }
+  let toviewCount = 0
+  try {
+    const resp = await fetchJson('https://api.bilibili.com/x/v2/history/toview', { headers })
+    if (resp.json?.code === 0 && Array.isArray(resp.json?.data?.list)) toviewCount = resp.json.data.list.length
+  } catch {
+    /* 稍后再看数量拿不到不影响收藏夹 */
+  }
+  return {
+    ok: true,
+    loggedIn: true,
+    mid,
+    uname: clean(data.uname || '', 40),
+    face: biliCoverUrl(data.face || ''),
+    vip: Number(data.vipStatus) === 1,
+    folders,
+    followed,
+    toviewCount,
+    warning,
+  }
+}
+
+// 收藏夹里的视频：/x/v3/fav/resource/list（每页 20）
+async function biliFavList({ id = '', page = 1, cookie = '', title = '' } = {}) {
+  if (!id) return { ok: false, error: '缺少收藏夹 ID' }
+  const resp = await fetchJson(
+    `https://api.bilibili.com/x/v3/fav/resource/list?media_id=${encodeURIComponent(id)}&pn=${page}&ps=${BILI_FAV_PAGE_SIZE}&platform=web&order=mtime&type=0&tid=0`,
+    { headers: biliHeaders(cookie) },
+  )
+  const json = resp.json
+  if (json?.code !== 0) {
+    const reason = json?.message || `HTTP ${resp.status}`
+    if ([400, 403, 404].includes(Number(json?.code))) {
+      return { ok: false, error: `读取收藏夹失败（${reason}）：私有收藏夹需要先在客户端内置窗口登录对应 B 站账号` }
+    }
+    return { ok: false, error: `读取收藏夹失败：${reason}` }
+  }
+  const data = json.data || {}
+  const medias = Array.isArray(data.medias) ? data.medias : []
+  const items = []
+  let invalid = 0
+  for (const raw of medias) {
+    const item = biliVideoItem(raw)
+    if (item) items.push(item)
+    else invalid += 1
+  }
+  return {
+    ok: true,
+    platformName: '哔哩哔哩',
+    sourceTitle: clean(data.info?.title || title || 'B站收藏夹', 80),
+    total: Number(data.info?.media_count) || items.length,
+    page,
+    pageSize: BILI_FAV_PAGE_SIZE,
+    hasMore: Boolean(data.has_more),
+    items,
+    invalid,
+  }
+}
+
+// 稍后再看：/x/v2/history/toview
+async function biliToviewList({ cookie = '' } = {}) {
+  const resp = await fetchJson('https://api.bilibili.com/x/v2/history/toview', { headers: biliHeaders(cookie) })
+  if (resp.json?.code !== 0) {
+    const message = Number(resp.json?.code) === -101 ? '需要先在内置窗口登录 B 站账号' : resp.json?.message || '读取稍后再看失败'
+    return { ok: false, error: message }
+  }
+  const list = Array.isArray(resp.json?.data?.list) ? resp.json.data.list : []
+  const items = list
+    .map((raw) =>
+      biliVideoItem({
+        ...raw,
+        upper: raw.owner || raw.upper,
+        cover: raw.pic || raw.cover || '',
+      }),
+    )
+    .filter(Boolean)
+  return { ok: true, platformName: '哔哩哔哩', sourceTitle: '稍后再看', total: items.length, page: 1, pageSize: items.length || 1, hasMore: false, items, invalid: 0 }
+}
+
+// UP 主合集：/x/polymer/web-space/seasons_archives_list（每页 30）
+async function biliSeasonList({ mid = '', seasonId = '', page = 1, cookie = '', title = '' } = {}) {
+  if (!mid || !seasonId) return { ok: false, error: '缺少 UP 主或合集 ID' }
+  const resp = await fetchJson(
+    `https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?mid=${encodeURIComponent(mid)}&season_id=${encodeURIComponent(seasonId)}&sort_reverse=false&page_num=${page}&page_size=${BILI_ARCHIVE_PAGE_SIZE}`,
+    { headers: biliHeaders(cookie) },
+  )
+  const json = resp.json
+  if (json?.code !== 0) return { ok: false, error: `读取合集失败：${json?.message || `HTTP ${resp.status}`}` }
+  const data = json.data || {}
+  const archives = Array.isArray(data.archives) ? data.archives : []
+  const items = archives.map((raw) => biliVideoItem(raw)).filter(Boolean)
+  const total = Number(data.page?.total) || items.length
+  return {
+    ok: true,
+    platformName: '哔哩哔哩',
+    sourceTitle: clean(data.meta?.name || title || 'B站合集', 80),
+    total,
+    page,
+    pageSize: BILI_ARCHIVE_PAGE_SIZE,
+    hasMore: page * BILI_ARCHIVE_PAGE_SIZE < total,
+    items,
+    invalid: archives.length - items.length,
+  }
+}
+
+// UP 主系列：/x/series/archives（每页 30）
+async function biliSeriesList({ mid = '', seriesId = '', page = 1, cookie = '', title = '' } = {}) {
+  if (!mid || !seriesId) return { ok: false, error: '缺少 UP 主或系列 ID' }
+  const headers = biliHeaders(cookie)
+  const resp = await fetchJson(
+    `https://api.bilibili.com/x/series/archives?mid=${encodeURIComponent(mid)}&series_id=${encodeURIComponent(seriesId)}&only_normal=true&sort=desc&pn=${page}&ps=${BILI_ARCHIVE_PAGE_SIZE}`,
+    { headers },
+  )
+  const json = resp.json
+  if (json?.code !== 0) return { ok: false, error: `读取系列失败：${json?.message || `HTTP ${resp.status}`}` }
+  const data = json.data || {}
+  const archives = Array.isArray(data.archives) ? data.archives : []
+  const items = archives.map((raw) => biliVideoItem(raw)).filter(Boolean)
+  const total = Number(data.page?.total) || items.length
+  let seriesTitle = clean(title || '', 80)
+  if (!seriesTitle) {
+    try {
+      for (let p = 1; p <= 3; p += 1) {
+        const listResp = await fetchJson(
+          `https://api.bilibili.com/x/polymer/web-space/seasons_series_list?mid=${encodeURIComponent(mid)}&page_num=${p}&page_size=20`,
+          { headers },
+        )
+        if (listResp.json?.code !== 0) break
+        const lists = listResp.json?.data?.items_lists || {}
+        const found = (lists.series_list || []).find((entry) => String(entry.meta?.series_id || '') === String(seriesId))
+        if (found?.meta?.name) {
+          seriesTitle = clean(found.meta.name, 80)
+          break
+        }
+        if (p * 20 >= (Number(lists.page?.total) || 0)) break
+      }
+    } catch {
+      /* 系列名拿不到不影响列表 */
+    }
+  }
+  return {
+    ok: true,
+    platformName: '哔哩哔哩',
+    sourceTitle: seriesTitle || `B站系列 ${seriesId}`,
+    total,
+    page,
+    pageSize: BILI_ARCHIVE_PAGE_SIZE,
+    hasMore: page * BILI_ARCHIVE_PAGE_SIZE < total,
+    items,
+    invalid: archives.length - items.length,
+  }
+}
+
+// UP 主投稿：/x/space/wbi/arc/search（需要 wbi 签名，每页 30）
+async function biliUploadsList({ mid = '', page = 1, cookie = '', title = '' } = {}) {
+  if (!mid) return { ok: false, error: '缺少 UP 主 UID' }
+  let json = null
+  try {
+    const signed = await biliSignedQuery({
+      mid: String(mid),
+      ps: BILI_UPLOAD_PAGE_SIZE,
+      tid: 0,
+      pn: page,
+      keyword: '',
+      order: 'pubdate',
+      platform: 'web',
+      web_location: 1550101,
+    })
+    const resp = await fetchJson(`https://api.bilibili.com/x/space/wbi/arc/search?${signed}`, { headers: biliHeaders(cookie) })
+    json = resp.json
+  } catch {
+    json = null
+  }
+  if (json?.code !== 0) {
+    const reason = Number(json?.code) === -352 ? 'B 站接口触发了风控校验，请稍后再试（登录 B 站账号后更稳定）' : json?.message || '接口没有返回数据'
+    return { ok: false, error: `读取 UP 主投稿失败：${reason}` }
+  }
+  const vlist = Array.isArray(json.data?.list?.vlist) ? json.data.list.vlist : []
+  const items = vlist.map((raw) => biliVideoItem(raw)).filter(Boolean)
+  const total = Number(json.data?.page?.count) || items.length
+  return {
+    ok: true,
+    platformName: '哔哩哔哩',
+    sourceTitle: clean(title || 'UP主投稿', 80),
+    total,
+    page,
+    pageSize: BILI_UPLOAD_PAGE_SIZE,
+    hasMore: page * BILI_UPLOAD_PAGE_SIZE < total,
+    items,
+    invalid: vlist.length - items.length,
+  }
+}
+
+// UP 主空间概况：名字、合集和系列列表、投稿总数
+async function biliBatchSpace({ mid = '', cookie = '' } = {}) {
+  const id = String(mid || '').trim()
+  if (!/^\d{1,20}$/.test(id)) return { ok: false, error: '请填写正确的 UP 主 UID（数字）或空间链接' }
+  const headers = biliHeaders(cookie)
+  let name = ''
+  let face = ''
+  let fans = 0
+  try {
+    const card = await fetchJson(`https://api.bilibili.com/x/web-interface/card?mid=${id}`, { headers })
+    name = clean(card.json?.data?.card?.name || '', 40)
+    face = biliCoverUrl(card.json?.data?.card?.face || '')
+    fans = Number(card.json?.data?.follower) || 0
+  } catch {
+    /* 名字拿不到不影响合集列表 */
+  }
+  const seasons = []
+  const series = []
+  const seenSeason = new Set()
+  const seenSeries = new Set()
+  let total = 0
+  for (let page = 1; page <= 5; page += 1) {
+    let json = null
+    try {
+      const resp = await fetchJson(
+        `https://api.bilibili.com/x/polymer/web-space/seasons_series_list?mid=${id}&page_num=${page}&page_size=20`,
+        { headers },
+      )
+      json = resp.json
+    } catch {
+      break
+    }
+    if (json?.code !== 0) break
+    const lists = json.data?.items_lists || {}
+    total = Number(lists.page?.total) || total
+    const pageSeasons = Array.isArray(lists.seasons_list) ? lists.seasons_list : []
+    const pageSeries = Array.isArray(lists.series_list) ? lists.series_list : []
+    for (const entry of pageSeasons) {
+      const meta = entry.meta || {}
+      const sid = String(meta.season_id || '')
+      if (!sid || seenSeason.has(sid)) continue
+      seenSeason.add(sid)
+      seasons.push({
+        type: 'season',
+        id: sid,
+        mid: id,
+        title: clean(meta.name || meta.title || '未命名合集', 80),
+        count: Number(meta.total) || (Array.isArray(entry.archives) ? entry.archives.length : 0),
+        cover: biliCoverUrl(meta.cover || ''),
+      })
+    }
+    for (const entry of pageSeries) {
+      const meta = entry.meta || {}
+      const sid = String(meta.series_id || '')
+      if (!sid || seenSeries.has(sid)) continue
+      seenSeries.add(sid)
+      series.push({
+        type: 'series',
+        id: sid,
+        mid: id,
+        title: clean(meta.name || meta.title || '未命名系列', 80),
+        count: Number(meta.total) || 0,
+        cover: biliCoverUrl(meta.cover || ''),
+      })
+    }
+    if (seasons.length + series.length >= total) break
+    if (!pageSeasons.length && !pageSeries.length) break
+  }
+  let uploadsCount = 0
+  try {
+    const signed = await biliSignedQuery({ mid: id, ps: 1, tid: 0, pn: 1, keyword: '', order: 'pubdate', platform: 'web', web_location: 1550101 })
+    const resp = await fetchJson(`https://api.bilibili.com/x/space/wbi/arc/search?${signed}`, { headers })
+    uploadsCount = Number(resp.json?.data?.page?.count) || 0
+  } catch {
+    /* 投稿数量拿不到不影响合集列表 */
+  }
+  return {
+    ok: true,
+    mid: id,
+    name: name || `UP主 ${id}`,
+    face,
+    fans,
+    seasons,
+    series,
+    uploadsCount,
+  }
+}
+
+// 抖音合集：把 mix 里的每个作品整理成可批量下载的条目（带直链）
+async function douyinBatchList({ mixId = '', cookie = '', title = '' } = {}) {
+  if (!mixId) return { ok: false, error: '缺少抖音合集 ID' }
+  const { mix, items } = await douyinMixItems(mixId, { cookie })
+  if (!items.length) return { ok: false, error: '抖音合集没有返回剧集（可能需要登录，或该合集不是公开的）' }
+  const sourceTitle = clean(title || mix?.mix_name || mix?.desc || items[0]?.desc || '抖音合集', 80)
+  const list = items.slice(0, BATCH_MAX_MIX_ITEMS).map((item, index) => {
+    const qualityList = douyinQualities(item.video)
+    const epTitle = clean(item.desc || item.item_title || '', 100) || `第${index + 1}集`
+    return {
+      key: String(item.aweme_id),
+      platform: 'douyin',
+      platformName: '抖音',
+      title: epTitle,
+      author: clean(item.author?.nickname || mix?.author?.nickname || '', 40),
+      cover: douyinCover(item),
+      duration: Math.round((Number(item.video?.duration) || 0) / 1000),
+      views: 0,
+      url: `https://www.douyin.com/video/${item.aweme_id}`,
+      qualities: qualityList,
+    }
+  })
+  const truncated = items.length > BATCH_MAX_MIX_ITEMS
+  return {
+    ok: true,
+    platformName: '抖音',
+    sourceTitle,
+    total: items.length,
+    page: 1,
+    pageSize: list.length || 1,
+    hasMore: false,
+    items: list,
+    invalid: 0,
+    warning: truncated ? `合集共 ${items.length} 集，仅列出前 ${BATCH_MAX_MIX_ITEMS} 集` : '',
+  }
+}
+
+async function shortBatchList({ platform = 'bilibili', source = {}, page = 1, cookie = '' } = {}) {
+  const pageNo = Math.max(1, Number(page) || 1)
+  if (platform === 'bilibili') {
+    if (source.type === 'fav') return biliFavList({ id: source.id, page: pageNo, cookie, title: source.title })
+    if (source.type === 'toview') return biliToviewList({ cookie })
+    if (source.type === 'season') return biliSeasonList({ mid: source.mid, seasonId: source.id, page: pageNo, cookie, title: source.title })
+    if (source.type === 'series') return biliSeriesList({ mid: source.mid, seriesId: source.id, page: pageNo, cookie, title: source.title })
+    if (source.type === 'uploads') return biliUploadsList({ mid: source.mid, page: pageNo, cookie, title: source.title })
+  }
+  if (platform === 'douyin' && source.type === 'mix') return douyinBatchList({ mixId: source.id, cookie, title: source.title })
+  return { ok: false, error: '不支持的批量来源' }
+}
+
+// 解析批量下载链接：B 站收藏夹 / 合集 / 系列 / UP 主空间 / 合集视频，抖音合集 / 短剧
+async function parseBiliBatchTarget(rawUrl, { cookie = '' } = {}) {
+  let parsed = null
+  try {
+    parsed = new URL(String(rawUrl || '').trim())
+  } catch {
+    return { ok: false, error: '链接格式不正确' }
+  }
+  const host = parsed.hostname.toLowerCase()
+  if (!(host === 'bilibili.com' || host.endsWith('.bilibili.com'))) return { ok: false, error: '不是 B 站链接' }
+  const path = parsed.pathname.replace(/\/+$/, '') || '/'
+  const query = parsed.searchParams
+  const source = (type, id, mid = '', title = '') => ({
+    ok: true,
+    kind: 'source',
+    source: { platform: 'bilibili', platformName: '哔哩哔哩', type, id: String(id), mid: String(mid || ''), title },
+  })
+  // 1) 收藏夹：space.bilibili.com/<mid>/favlist?fid=...
+  let matched = path.match(/^\/(\d+)\/favlist$/i)
+  if (matched) {
+    const fid = query.get('fid') || query.get('media_id') || ''
+    if (!fid) return { ok: false, error: '收藏夹链接里没有 fid 参数' }
+    return source('fav', fid, matched[1])
+  }
+  // 2) 新版收藏夹：www.bilibili.com/list/ml<fid> / medialist/detail/ml<fid>
+  matched = path.match(/^\/list\/ml(\d+)$/i) || path.match(/^\/medialist\/detail\/ml(\d+)$/i)
+  if (matched) return source('fav', matched[1])
+  // 3) 合集 / 系列：space.bilibili.com/<mid>/lists/<id>?type=season|series
+  matched = path.match(/^\/(\d+)\/lists\/(\d+)$/i)
+  if (matched) {
+    const type = String(query.get('type') || 'season').toLowerCase() === 'series' ? 'series' : 'season'
+    return source(type, matched[2], matched[1])
+  }
+  // 4) 合集 / 系列详情页：space.bilibili.com/<mid>/channel/collectiondetail?sid=...
+  matched = path.match(/^\/(\d+)\/channel\/(collectiondetail|seriesdetail)$/i)
+  if (matched) {
+    const sid = query.get('sid') || ''
+    if (!sid) return { ok: false, error: '合集链接里没有 sid 参数' }
+    return source(matched[2].toLowerCase() === 'seriesdetail' ? 'series' : 'season', sid, matched[1])
+  }
+  // 5) UP 主投稿：space.bilibili.com/<mid>/upload/video
+  matched = path.match(/^\/(\d+)\/upload(?:\/video)?$/i)
+  if (matched) {
+    return source('uploads', matched[1], matched[1], 'UP主投稿')
+  }
+  // 6) UP 主空间首页：space.bilibili.com/<mid>
+  matched = path.match(/^\/(\d+)$/i)
+  if (matched) return { ok: true, kind: 'space', mid: matched[1] }
+  // 7) 视频链接：如果属于某个合集，就加载整个合集
+  const ids = biliIdFromUrl(rawUrl)
+  if (ids.bvid || ids.aid) {
+    const q = ids.bvid ? `bvid=${ids.bvid}` : `aid=${ids.aid}`
+    const view = await fetchJson(`https://api.bilibili.com/x/web-interface/view?${q}`, { headers: biliHeaders(cookie) })
+    const data = view.json?.data
+    if (!data) return { ok: false, error: view.json?.message || '没有取到 B 站视频信息' }
+    const season = data.ugc_season
+    if (season?.id) {
+      return source('season', season.id, season.mid || data.owner?.mid || '', clean(season.title || '', 80))
+    }
+    return { ok: false, error: '这个视频不在合集里；可以粘贴 UP 主空间链接、合集链接或收藏夹链接来批量下载' }
+  }
+  if (ids.epId || ids.seasonId) return { ok: false, error: '番剧暂不支持批量下载，请粘贴 UP 主合集 / 收藏夹链接' }
+  return { ok: false, error: '没有识别出这个 B 站链接里的收藏夹 / 合集 / UP 主信息' }
+}
+
+async function parseShortBatchUrl(rawUrl, { cookies = {} } = {}) {
+  const input = String(rawUrl || '').trim()
+  const platform = detectShortPlatform(input)
+  if (!platform) return { ok: false, error: '不是受支持的短视频平台链接' }
+  const cookie = String(cookies[platform.key] || '')
+  let finalUrl = input
+  if (/b23\.tv|bili2233\.cn|v\.douyin\.com|v\.kuaishou\.com/i.test(input)) {
+    finalUrl = (await resolveFinalUrl(input, cookie ? { cookie } : {})) || input
+  }
+  try {
+    if (platform.key === 'bilibili') return await parseBiliBatchTarget(finalUrl, { cookie })
+    if (platform.key === 'douyin') {
+      const mixId = douyinMixIdFromUrl(finalUrl) || douyinMixIdFromUrl(input)
+      if (mixId) {
+        const { mix, items } = await douyinMixItems(mixId, { cookie })
+        const title = clean(mix?.mix_name || mix?.desc || items[0]?.desc || '抖音合集', 80)
+        return { ok: true, kind: 'source', source: { platform: 'douyin', platformName: '抖音', type: 'mix', id: mixId, title } }
+      }
+      const awemeId = douyinIdFromUrl(finalUrl) || douyinIdFromUrl(input)
+      if (awemeId) {
+        const result = await resolveDouyin(finalUrl || input, { cookie })
+        if (result.ok && result.kind === 'series' && result.episodes?.length > 1) {
+          return {
+            ok: true,
+            kind: 'source',
+            source: { platform: 'douyin', platformName: '抖音', type: 'mix', id: result.itemId || mixId || '', title: result.seriesTitle || result.title || '抖音合集' },
+          }
+        }
+        return { ok: false, error: '这个抖音作品不在合集 / 短剧里；单条视频请在「解析视频」里下载。' }
+      }
+      return { ok: false, error: '没有识别出抖音合集 ID，请粘贴合集 / 短剧链接' }
+    }
+    const result = await resolveShort({ url: finalUrl, cookie, platform: platform.key })
+    if (result.ok && Array.isArray(result.episodes) && result.episodes.length > 1) {
+      return { ok: true, kind: 'resolved', result }
+    }
+    return { ok: false, error: result.error || '这个链接不是合集 / 收藏夹，或者没有可批量下载的分集' }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error).slice(0, 160) }
+  }
+}
+
+// 批量下载单个 B 站视频：只取最高一档 MP4 + 最高一档 DASH（≤1080P），不做逐档枚举，速度快很多
+async function biliBatchQualities({ bvid, aid, cid, cookie = '', durationSec = 0 }) {
+  const qualities = []
+  const seen = new Set()
+  let formats = []
+  try {
+    const first = await biliPlayInfo({ bvid, aid, cid, qn: 127, cookie })
+    formats = Array.isArray(first?.data?.support_formats) ? first.data.support_formats : []
+    const labelByQuality = new Map(
+      formats.map((format) => [Number(format.quality), clean(format.new_description || format.description || '', 30)]),
+    )
+    const durl = biliMp4Durl(first) ? first.data.durl[0] : null
+    if (durl?.url) {
+      const quality = Number(first.data.quality) || 0
+      if (quality && !seen.has(quality)) {
+        seen.add(quality)
+        qualities.push({
+          label: labelByQuality.get(quality) || BILI_QN_LABELS[quality] || `${quality}P`,
+          quality: String(quality),
+          url: durl.url,
+          format: 'mp4',
+          size: Number(durl.size) || 0,
+        })
+      }
+    }
+  } catch {
+    /* MP4 拿不到就只试 DASH */
+  }
+  const mp4Best = qualities.reduce((max, item) => Math.max(max, Number(item.quality) || 0), 0)
+  const dashTooLong = durationSec > 2700
+  if (!dashTooLong) {
+    try {
+      const dashJson = await biliPlayInfo({ bvid, aid, cid, qn: 0, cookie, variant: 'dash' })
+      const dash = dashJson?.data?.dash
+      const dashFormats = Array.isArray(dashJson?.data?.support_formats) ? dashJson.data.support_formats : []
+      const labelByQuality = new Map(
+        dashFormats.map((format) => [Number(format.quality), clean(format.new_description || format.description || '', 30)]),
+      )
+      if (dash) {
+        const videos = Array.isArray(dash.video) ? dash.video : []
+        const audios = Array.isArray(dash.audio) ? dash.audio : []
+        // 合并器只吃 AAC / Opus；优先挑 AAC 音轨，避免拿到杜比（ec-3）音轨合不了
+        const aacAudios = audios.filter((item) => /mp4a|aac/i.test(`${item.codecs || ''} ${item.codec || ''} ${item.mimeType || ''}`))
+        const audio = [...(aacAudios.length ? aacAudios : audios)].sort(
+          (left, right) => (Number(right.bandwidth) || 0) - (Number(left.bandwidth) || 0),
+        )[0]
+        const audioUrl = audio?.baseUrl || audio?.base_url || ''
+        const byId = new Map()
+        for (const video of videos) {
+          const qn = Number(video.id) || 0
+          if (!qn) continue
+          const existing = byId.get(qn)
+          if (!existing || (Number(video.codecid) === 7 && Number(existing.codecid) !== 7)) byId.set(qn, video)
+        }
+        const sortedVideos = [...byId.values()].sort((left, right) => (Number(right.id) || 0) - (Number(left.id) || 0))
+        for (const video of sortedVideos) {
+          const qn = Number(video.id) || 0
+          const videoUrl = video.baseUrl || video.base_url || ''
+          if (!qn || !videoUrl || !audioUrl || seen.has(qn) || qn <= mp4Best || qn > 80) continue
+          seen.add(qn)
+          qualities.push({
+            label: `${labelByQuality.get(qn) || BILI_QN_LABELS[qn] || `${qn}P`}（音视频合并）`,
+            quality: String(qn),
+            format: 'dash',
+            videoUrl,
+            audioUrl,
+            size: 0,
+          })
+        }
+      }
+    } catch {
+      /* DASH 拿不到就只用 MP4 */
+    }
+  }
+  qualities.sort((left, right) => Number(right.quality) - Number(left.quality))
+  const hasDash = qualities.some((item) => item.format === 'dash')
+  const note = hasDash
+    ? '批量下载使用最高清晰度：B 站 1080P 为音视频分离流，下载时自动合并成 MP4'
+    : dashTooLong
+      ? '视频超过 45 分钟，跳过 1080P 合并，使用单文件 MP4 档位'
+      : ''
+  return { qualities, note }
+}
+
+async function resolveBilibiliBatchItem({ bvid = '', aid = '', cookie = '' } = {}) {
+  if (!bvid && !aid) return { ok: false, error: '缺少 B 站视频 ID' }
+  const headers = biliHeaders(cookie)
+  const query = bvid ? `bvid=${encodeURIComponent(bvid)}` : `aid=${encodeURIComponent(aid)}`
+  const view = await fetchJson(`https://api.bilibili.com/x/web-interface/view?${query}`, { headers })
+  const data = view.json?.data
+  if (!data) {
+    const message = view.json?.message || ''
+    return { ok: false, error: message === '啥都木有' ? '视频不存在或已失效' : message || '没有取到 B 站视频信息' }
+  }
+  const realBvid = data.bvid || bvid
+  const pages = Array.isArray(data.pages) && data.pages.length ? data.pages : [{ cid: data.cid, page: 1, part: data.title }]
+  const firstPage = pages[0]
+  const cid = Number(firstPage.cid) || Number(data.cid)
+  const durationSec = Number(data.duration) || 0
+  const { qualities, note } = await biliBatchQualities({ bvid: realBvid, aid: data.aid, cid, cookie, durationSec })
+  if (!qualities.length) return { ok: false, error: 'B 站没有返回可下载的播放地址（可能需要登录账号）' }
+  const multiPartNote =
+    pages.length > 1 ? `该视频共 ${pages.length} 个分 P，批量下载会保存 P1「${clean(firstPage.part || '正片', 40)}」；其它分 P 请粘贴单条链接在解析页勾选` : ''
+  const bestQuality = Number(qualities[0]?.quality) || 0
+  const loginNote = !cookie && bestQuality < 80 ? '当前未登录 B 站，最高只能拿到这个清晰度；在内置窗口登录后可下载 1080P' : ''
+  return {
+    ok: true,
+    platform: 'bilibili',
+    platformName: '哔哩哔哩',
+    kind: pages.length > 1 ? 'series' : 'video',
+    itemId: realBvid,
+    title: clean(data.title, 120),
+    author: clean(data.owner?.name || '', 40),
+    cover: biliCoverUrl(data.pic || ''),
+    duration: durationSec,
+    pageUrl: `https://www.bilibili.com/video/${realBvid}`,
+    referer: 'https://www.bilibili.com/',
+    cookie,
+    qualities,
+    note: multiPartNote || loginNote || note,
   }
 }
 
@@ -1276,4 +1947,11 @@ module.exports = {
   resolveShort,
   sniffShort,
   extractAssignedJson,
+  // 批量下载
+  biliBatchOverview,
+  biliBatchSpace,
+  biliMidFromInput,
+  shortBatchList,
+  parseShortBatchUrl,
+  resolveBilibiliBatchItem,
 }

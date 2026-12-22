@@ -53,7 +53,17 @@ const {
 const { resolveSeries, resolvePlatformCover } = require('./series')
 const { DownloadManager } = require('./download')
 const { PLATFORMS, detectPlatformByUrl, platformByKey } = require('./platforms')
-const { SHORT_PLATFORMS, resolveShort, detectShortPlatform } = require('./shortvideo')
+const {
+  SHORT_PLATFORMS,
+  resolveShort,
+  detectShortPlatform,
+  biliBatchOverview,
+  biliBatchSpace,
+  biliMidFromInput,
+  shortBatchList,
+  parseShortBatchUrl,
+  resolveBilibiliBatchItem,
+} = require('./shortvideo')
 const {
   MUSIC_PLATFORMS,
   searchMusic,
@@ -2233,6 +2243,83 @@ function registerIpc() {
         errorCode: String(error?.message || error),
         url,
       })
+      return { ok: false, error: String(error?.message || error).slice(0, 160) }
+    }
+  })
+
+  // 短视频批量下载：收藏夹 / 稍后再看 / UP 主合集和系列 / 投稿 / 抖音合集
+  const readShortCookie = async (key) => {
+    const platform = SHORT_PLATFORMS.find((item) => item.key === key)
+    if (!platform) return ''
+    try {
+      return (await readPartitionCookie(platform.partition, platform.home)) || ''
+    } catch {
+      return ''
+    }
+  }
+
+  ipcMain.handle('short:batch:overview', async (_event, payload = {}) => {
+    const key = String(payload.platform || 'bilibili')
+    if (key !== 'bilibili') return { ok: false, error: '目前仅 B 站支持读取账号收藏夹和稍后再看' }
+    try {
+      const cookie = String(payload.cookie || '') || (await readShortCookie('bilibili'))
+      return await biliBatchOverview({ cookie })
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error).slice(0, 160) }
+    }
+  })
+
+  ipcMain.handle('short:batch:space', async (_event, payload = {}) => {
+    try {
+      const cookie = String(payload.cookie || '') || (await readShortCookie('bilibili'))
+      const mid = biliMidFromInput(payload.mid || payload.input || payload.url || '')
+      if (!mid) return { ok: false, error: '请粘贴 UP 主空间链接或直接填写数字 UID' }
+      return await biliBatchSpace({ mid, cookie })
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error).slice(0, 160) }
+    }
+  })
+
+  ipcMain.handle('short:batch:list', async (_event, payload = {}) => {
+    const source = payload.source && typeof payload.source === 'object' ? payload.source : {}
+    const key = String(source.platform || payload.platform || 'bilibili')
+    if (!SHORT_PLATFORMS.some((item) => item.key === key)) return { ok: false, error: '不支持的平台' }
+    try {
+      const cookie = String(payload.cookie || '') || (await readShortCookie(key))
+      return await shortBatchList({ platform: key, source, page: Number(payload.page) || 1, cookie })
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error).slice(0, 160) }
+    }
+  })
+
+  ipcMain.handle('short:batch:parse-url', async (_event, payload = {}) => {
+    const url = normalizeUrlText(payload.url)
+    if (!isHttpUrl(url)) return { ok: false, error: '链接格式不正确，请粘贴完整的 http(s) 链接' }
+    try {
+      const cookies = {}
+      for (const platform of SHORT_PLATFORMS) cookies[platform.key] = await readShortCookie(platform.key)
+      return await parseShortBatchUrl(url, { cookies })
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error).slice(0, 160) }
+    }
+  })
+
+  ipcMain.handle('short:batch:resolve', async (_event, payload = {}) => {
+    const key = String(payload.platform || 'bilibili')
+    try {
+      if (key === 'bilibili') {
+        const cookie = String(payload.cookie || '') || (await readShortCookie('bilibili'))
+        return await resolveBilibiliBatchItem({
+          bvid: String(payload.bvid || ''),
+          aid: String(payload.aid || ''),
+          cookie,
+        })
+      }
+      const url = normalizeUrlText(payload.url)
+      if (!isHttpUrl(url)) return { ok: false, error: '缺少视频链接' }
+      const cookie = String(payload.cookie || '') || (await readShortCookie(key))
+      return await resolveShort({ url, cookie, platform: key })
+    } catch (error) {
       return { ok: false, error: String(error?.message || error).slice(0, 160) }
     }
   })
