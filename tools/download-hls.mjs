@@ -279,11 +279,15 @@ async function main() {
     await new Promise((resolve) => stream.end(resolve))
   }
   fs.renameSync(partPath, outputPath)
-  fs.rmSync(cacheDir, { recursive: true, force: true })
-
   const stat = fs.statSync(outputPath)
   const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1)
   console.log(`已完成：${outputPath}（${(stat.size / 1048576).toFixed(1)} MB，${total} 个分片，耗时 ${elapsed}s）`)
+  // 合并已经成功，清缓存失败（Windows 上偶尔文件句柄没放完报 ENOTEMPTY）只提示，不算下载失败
+  try {
+    fs.rmSync(cacheDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 })
+  } catch (error) {
+    console.error(`提示：缓存目录没有删干净，可手动删除 ${cacheDir}（${error?.message || error}）`)
+  }
 }
 
 const exit = (code) => {
