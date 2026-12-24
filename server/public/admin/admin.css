@@ -408,6 +408,56 @@ main {
   color: var(--muted);
 }
 
+/* 质量与错误：标题右侧「显示已修复」开关 + 每行标记按钮 */
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.panel-head h3 {
+  margin: 0;
+}
+
+.qa-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.qa-toggle input {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.qa-fix-btn {
+  padding: 4px 9px;
+  font-size: 12px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.qa-fix-btn.restore {
+  color: var(--orange);
+  border-color: rgba(255, 180, 84, 0.4);
+}
+
+.qa-error-code {
+  word-break: break-word;
+  max-width: 560px;
+}
+
 .grid-2 {
   display: grid;
   grid-template-columns: 1.6fr 1fr;
@@ -455,6 +505,13 @@ main {
   gap: 9px;
 }
 
+/* 条数多（平台 / 域名等全量展示）时面板内滚动，不丢数据也不把页面拉太长 */
+.bars.scroll {
+  max-height: 380px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
 .bar-row {
   display: grid;
   grid-template-columns: minmax(78px, 132px) 1fr 58px;
@@ -492,6 +549,18 @@ main {
 /* 表格 */
 .table-wrap {
   overflow: auto;
+}
+
+/* 表格分页脚：总条数 + 上一页 / 下一页 */
+.table-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--muted);
 }
 
 table {

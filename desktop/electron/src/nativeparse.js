@@ -206,6 +206,9 @@ function tencentError(detail) {
   if (/会员|vip|付费|购买|登录|权限|无权/i.test(message)) {
     return `腾讯视频提示：${message}（需要登录会员或购买后才能看完整版）`
   }
+  if (/外星人劫走|不存在|已下线|已删除|已失效|已下架/.test(message)) {
+    return `腾讯视频提示该视频已下架、失效或暂时不可用${message ? `（${message}）` : ''}`
+  }
   return `腾讯视频接口返回失败${message ? `：${message}` : ''}`
 }
 

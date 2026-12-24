@@ -8,6 +8,7 @@
     page: 'overview',
     days: 30,
     feedback: { page: 1, pageSize: 20, status: '', q: '', total: 0, current: null },
+    quality: { showFixed: false },
     timer: 0,
   }
 
@@ -137,9 +138,12 @@
 
   function barList(container, rows, options = {}) {
     if (!rows.length) {
+      container.classList.remove('scroll')
       container.innerHTML = '<div class="empty">暂无数据</div>'
       return
     }
+    // 条数多时不再截断，改成面板内滚动，保证每一条都能看到
+    container.classList.toggle('scroll', rows.length > 12)
     const max = Math.max(1, ...rows.map((row) => Number(row.value) || 0))
     container.innerHTML = rows
       .map((row) => {
@@ -195,13 +199,24 @@
     </div>`
   }
 
-  function table(container, columns, rows, emptyText = '暂无数据') {
+  function table(container, columns, rows, emptyText = '暂无数据', options = {}) {
     if (!rows.length) {
       container.innerHTML = `<div class="empty">${esc(emptyText)}</div>`
       return
     }
+    // 全量数据一次都拿回来了，这里分页只是为了别把上千行一次性塞进 DOM；
+    // 行数变了（切统计窗口 / 刷新）就回到第 1 页。
+    const pageSize = options.pageSize || 50
+    const mark = `${rows.length}:${options.pageSize || 0}`
+    const pages = Math.max(1, Math.ceil(rows.length / pageSize))
+    let page = container.dataset.tableRows === mark ? Number(container.dataset.tablePage) || 1 : 1
+    if (page > pages) page = pages
+    container.dataset.tableRows = mark
+    container.dataset.tablePage = String(page)
+    const start = (page - 1) * pageSize
+    const slice = rows.slice(start, start + pageSize)
     const head = columns.map((col) => `<th class="${col.num ? 'num' : ''}">${esc(col.title)}</th>`).join('')
-    const body = rows
+    const body = slice
       .map(
         (row) =>
           `<tr>${columns
@@ -209,7 +224,24 @@
             .join('')}</tr>`,
       )
       .join('')
-    container.innerHTML = `<div class="table-wrap" style="--cols:${columns.length}"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`
+    const pager =
+      pages > 1
+        ? `<div class="table-foot">
+            <span class="muted">共 ${fmt(rows.length)} 条 · 第 ${page} / ${pages} 页</span>
+            <span class="range">
+              <button data-page-step="-1"${page <= 1 ? ' disabled' : ''}>上一页</button>
+              <button data-page-step="1"${page >= pages ? ' disabled' : ''}>下一页</button>
+            </span>
+          </div>`
+        : `<div class="table-foot"><span class="muted">共 ${fmt(rows.length)} 条</span></div>`
+    container.innerHTML = `<div class="table-wrap" style="--cols:${columns.length}"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>${pager}`
+    container.onclick = (event) => {
+      const button = event.target.closest('button[data-page-step]')
+      if (!button || button.disabled) return
+      const next = (Number(container.dataset.tablePage) || 1) + Number(button.dataset.pageStep)
+      container.dataset.tablePage = String(Math.min(pages, Math.max(1, next)))
+      table(container, columns, rows, emptyText, options)
+    }
   }
 
   // ---------- 概览 ----------
@@ -313,7 +345,7 @@
       item.ok += row.ok
       group.set(label, item)
     }
-    const rows = Array.from(group.values()).sort((a, b) => b.value - a.value).slice(0, 14)
+    const rows = Array.from(group.values()).sort((a, b) => b.value - a.value)
     barList($('#plat-bars'), rows)
     table(
       $('#plat-table'),
@@ -423,8 +455,10 @@
         { title: '用户', key: 'username', render: (row) => esc(row.username) },
         { title: '邮箱', key: 'email', render: (row) => esc(row.email) },
         { title: '事件数', key: 'events', num: true, render: (row) => fmt(row.events) },
+        { title: '注册时间', key: 'created_at', render: (row) => esc(timeText(row.created_at)) },
       ],
       data.topUsers,
+      '暂无用户',
     )
   }
 
@@ -561,7 +595,8 @@
 
   // ---------- 质量 ----------
   async function loadQuality() {
-    const { data } = await api(`/api/admin/quality?days=${state.days}`)
+    const showFixed = state.quality.showFixed
+    const { data } = await api(`/api/admin/quality?days=${state.days}${showFixed ? '&showFixed=1' : ''}`)
     table(
       $('#qa-lines'),
       [
@@ -573,15 +608,42 @@
       ],
       data.lines,
     )
+    const counts = data.counts || {}
+    $('#qa-show-fixed').checked = showFixed
+    $('#qa-fixed-count').textContent =
+      `未修复 ${fmt(counts.openGroups)} 组 / ${fmt(counts.openEvents)} 次 · ` +
+      `已修复 ${fmt(counts.fixedGroups)} 组 / ${fmt(counts.fixedEvents)} 次` +
+      (showFixed ? '' : '（已修复默认隐藏）')
+    const columns = [
+      { title: '错误', key: 'error_code', render: (row) => `<span class="qa-error-code">${esc(row.error_code)}</span>` },
+      { title: '平台', key: 'platform', render: (row) => esc(row.platform || '—') },
+      { title: '事件', key: 'event', render: (row) => esc(eventLabel(row.event)) },
+      { title: '次数', key: 'count', num: true, render: (row) => fmt(row.count) },
+    ]
+    if (showFixed) {
+      columns.push({
+        title: '修复时间',
+        key: 'fixed_at',
+        render: (row) => (row.fixed ? esc(timeText(row.fixed_at)) : '—'),
+      })
+    }
+    columns.push({
+      title: '操作',
+      key: 'ops',
+      render: (row) =>
+        row.fixed
+          ? `<button class="qa-fix-btn restore" data-qa-fix="0" data-error="${esc(row.error_code)}" data-platform="${esc(
+              row.platform || '',
+            )}" data-event="${esc(row.event || '')}">恢复未修复</button>`
+          : `<button class="qa-fix-btn" data-qa-fix="1" data-error="${esc(row.error_code)}" data-platform="${esc(
+              row.platform || '',
+            )}" data-event="${esc(row.event || '')}">标记已修复</button>`,
+    })
     table(
       $('#qa-errors'),
-      [
-        { title: '错误', key: 'error_code', render: (row) => esc(row.error_code) },
-        { title: '平台', key: 'platform', render: (row) => esc(row.platform || '—') },
-        { title: '事件', key: 'event', render: (row) => esc(eventLabel(row.event)) },
-        { title: '次数', key: 'count', num: true, render: (row) => fmt(row.count) },
-      ],
+      columns,
       data.errors,
+      showFixed ? '暂无错误' : '没有未修复的错误（勾选「显示已修复」可查看已修复项）',
     )
   }
 
@@ -763,6 +825,35 @@
     })
     $('#fb-modal').addEventListener('click', (event) => {
       if (event.target === $('#fb-modal')) $('#fb-modal').hidden = true
+    })
+
+    $('#qa-show-fixed').addEventListener('change', async (event) => {
+      state.quality.showFixed = event.target.checked
+      try {
+        await loadQuality()
+      } catch (error) {
+        toast(error.message)
+      }
+    })
+    $('#qa-errors').addEventListener('click', async (event) => {
+      const button = event.target.closest('button[data-qa-fix]')
+      if (!button) return
+      const fixed = button.dataset.qaFix === '1'
+      try {
+        await api('/api/admin/quality/errors/fix', {
+          method: 'POST',
+          body: {
+            error_code: button.dataset.error,
+            platform: button.dataset.platform,
+            event: button.dataset.event,
+            fixed,
+          },
+        })
+        toast(fixed ? '已标记为已修复' : '已恢复为未修复')
+        await loadQuality()
+      } catch (error) {
+        toast(error.message)
+      }
     })
 
     let resizeTimer = 0

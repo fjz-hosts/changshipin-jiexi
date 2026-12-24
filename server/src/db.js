@@ -166,6 +166,15 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 );
 CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits (window_start);
 
+-- 质量与错误：把某条错误（错误码 + 平台 + 事件）标记为已修复，默认不再显示
+CREATE TABLE IF NOT EXISTS error_fixes (
+  error_code text NOT NULL,
+  platform text NOT NULL DEFAULT '',
+  event text NOT NULL DEFAULT 'error',
+  fixed_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (error_code, platform, event)
+);
+
 -- 老库平滑升级：列不存在时补上
 ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version integer NOT NULL DEFAULT 0;
 ALTER TABLE feedback ADD COLUMN IF NOT EXISTS context jsonb;

@@ -419,7 +419,7 @@ class Store {
   _defaults() {
     return {
       version: CONFIG_VERSION,
-      nativeParseVersion: 2,
+      nativeParseVersion: 3,
       lines: DEFAULT_LINES.map((line, index) => normalizeLine(line, index)),
       defaultLineId: DEFAULT_LINES[0]?.id || '',
       history: [],
@@ -454,7 +454,15 @@ class Store {
       const data = JSON.parse(raw)
       const lines = Array.isArray(data.lines) ? data.lines.map(normalizeLine).filter(Boolean) : []
       const migrateNative = (Number(data.nativeParseVersion) || 0) < 2
+      // v3：一次性关闭已确认不可用的内置线路（爱奇艺 / 优酷原生解析、域名失效的极速解析、
+      // 经常连接超时的 PlayerJY）。旧配置里它们可能被误点启用，留在换线链里只会多出错误。
+      const migrateBrokenLines = (Number(data.nativeParseVersion) || 0) < 3
       for (const line of lines) {
+        if (migrateBrokenLines && line.builtin) {
+          if (['builtin-iqiyi-native', 'builtin-youku-native', 'builtin-2s0', 'builtin-playerjy'].includes(line.id)) {
+            line.enabled = false
+          }
+        }
         if (line.id === 'builtin-mgtv-native') {
           line.kind = 'mgtv'
           line.url = 'mgtv://auto'
@@ -497,7 +505,7 @@ class Store {
         ...defaults,
         ...data,
         version: CONFIG_VERSION,
-        nativeParseVersion: 2,
+        nativeParseVersion: 3,
         lines: lines.length ? lines : defaults.lines,
         history: normalizeHistory(data.history),
         shortHistory: normalizeShortHistory(data.shortHistory),
@@ -1190,3 +1198,4 @@ class Store {
 }
 
 module.exports = { Store, normalizeLine }
+

@@ -203,6 +203,19 @@
     return PLATFORMS.find((item) => item.key === key) || null
   }
 
+  // 平台专属线路（芒果 / 腾讯 / 爱奇艺 / 优酷原生解析）只能处理对应平台的链接；
+  // 用在别的平台链接上（例如「换线路」误切到芒果原生）只会白跑一趟并产生一条报错。
+  function lineFitsPlatform(line, platformKey) {
+    if (!line?.platform) return true
+    if (!platformKey) return false
+    return line.platform === platformKey
+  }
+
+  // 爱奇艺 / 优酷原生解析已确认失效（新版页面签名接口 / 匿名设备 -6004），不再参与自动换线
+  function unsupportedNative(line) {
+    return line?.kind === 'native' && (line.platform === 'iqiyi' || line.platform === 'youku')
+  }
+
   function detectShortPlatform(rawUrl) {
     let host = ''
     try {
@@ -3864,10 +3877,10 @@
   }
 
   function parseChain(primaryId, videoUrl) {
-    const all = enabledLines()
+    const all = enabledLines().filter((line) => !unsupportedNative(line))
     if (!all.length) return []
     const platformKey = detectPlatform(videoUrl)
-    const fitting = platformKey ? all.filter((line) => !line.platform || line.platform === platformKey) : all
+    const fitting = platformKey ? all.filter((line) => lineFitsPlatform(line, platformKey)) : all
     const enabled = fitting.length ? fitting : all
     const isDead = (line) => state.lineHealth[line.id]?.ok === false
     // 体检失效的线路不删除，只排到最后：接口可能只是临时抽风，真到那一步还会再试。
@@ -3947,6 +3960,22 @@
     renderEpisodeBar()
     const platform = platformInfo(detectPlatform(videoUrl))
     if (!platform) toast('未识别的平台，仍会尝试用线路解析', 'warn')
+    // 手动点某条线路时先检查平台是否匹配，避免把芒果原生线路用在腾讯链接上白跑并记一条错误
+    if (!chain && lineId) {
+      const requested = (state.config.lines || []).find((item) => item.id === lineId)
+      const currentPlatform = platformInfo(detectPlatform(videoUrl))
+      if (requested && !lineFitsPlatform(requested, currentPlatform?.key || null)) {
+        toast(
+          `「${requested.name}」只适用于${platformInfo(requested.platform)?.name || '对应平台'}链接，当前是${currentPlatform?.name || '其他平台'}链接`,
+          'warn',
+        )
+        return
+      }
+      if (requested && unsupportedNative(requested)) {
+        toast(`「${requested.name}」已失效，请换用其他线路`, 'warn')
+        return
+      }
+    }
     // 789 等网页线路不需要平台登录，不再弹「爱奇艺未登录 / 需要登录会员」这类误导提示（2026-11-20 用户要求）
 
     const lines = chain ? parseChain(lineId || state.currentLineId, videoUrl) : (state.config.lines.filter((l) => l.id === lineId))
@@ -4233,7 +4262,10 @@
   }
 
   async function nextLine() {
-    const enabled = enabledLines()
+    const platformKey = state.currentVideoUrl ? detectPlatform(state.currentVideoUrl) : null
+    const candidates = enabledLines().filter((line) => !unsupportedNative(line))
+    const fitting = platformKey ? candidates.filter((line) => lineFitsPlatform(line, platformKey)) : candidates
+    const enabled = fitting.length ? fitting : candidates
     if (!enabled.length) {
       toast('没有启用的线路', 'warn')
       return

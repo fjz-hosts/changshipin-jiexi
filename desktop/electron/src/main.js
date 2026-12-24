@@ -1756,6 +1756,15 @@ function registerIpc() {
     const lines = store.get('lines') || []
     const line = lines.find((item) => item.id === payload.lineId) || lines.find((item) => item.enabled)
     if (!line) return { ok: false, error: '没有可用的解析线路，请先在「线路管理」里启用一条线路' }
+    // 平台专属线路不能处理其他平台的链接（例如拿芒果TV 原生解析去解腾讯视频链接）
+    const urlPlatform = detectPlatformByUrl(url)
+    if (line.platform && line.platform !== (urlPlatform?.key || '')) {
+      const ownName = { mgtv: '芒果TV', qq: '腾讯视频', iqiyi: '爱奇艺', youku: '优酷' }[line.platform] || line.platform
+      return {
+        ok: false,
+        error: `「${line.name}」只适用于${ownName}链接，当前链接${urlPlatform ? `是${urlPlatform.name}` : `不是${ownName}链接`}`,
+      }
+    }
     try {
       let cookieHeader = ''
       if (line.kind === 'mgtv' || line.kind === 'native') {

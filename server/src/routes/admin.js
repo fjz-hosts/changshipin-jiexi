@@ -33,7 +33,7 @@ adminRouter.get('/overview', async (_req, res, next) => {
       many(
         `SELECT COALESCE(version, '未知') AS version, count(*)::int AS count
          FROM devices WHERE last_seen > now() - interval '7 days'
-         GROUP BY 1 ORDER BY 2 DESC LIMIT 12`,
+         GROUP BY 1 ORDER BY 2 DESC`,
       ),
       one('SELECT count(*)::int AS n FROM feedback WHERE created_at >= current_date'),
       one('SELECT count(*)::int AS n FROM feedback WHERE status = 0'),
@@ -145,8 +145,7 @@ adminRouter.get('/platforms', async (req, res, next) => {
        FROM usage_events
        WHERE created_at >= now() - ($1::int * interval '1 day')
        GROUP BY 1, 2, 3
-       ORDER BY total DESC
-       LIMIT 300`,
+       ORDER BY total DESC`,
       [days],
     )
     res.json({ ok: true, data: rows })
@@ -158,6 +157,7 @@ adminRouter.get('/platforms', async (req, res, next) => {
 adminRouter.get('/quality', async (req, res, next) => {
   try {
     const days = clampDays(req.query.days)
+    const showFixed = ['1', 'true', 'yes'].includes(String(req.query.showFixed || '').toLowerCase())
     const [lines, errors] = await Promise.all([
       many(
         `SELECT COALESCE(line_kind, '未知') AS line_kind,
@@ -172,15 +172,61 @@ adminRouter.get('/quality', async (req, res, next) => {
         [days],
       ),
       many(
-        `SELECT COALESCE(error_code, '未知') AS error_code, COALESCE(platform, '') AS platform,
-                COALESCE(event, '') AS event, count(*)::int AS count
-         FROM usage_events
-         WHERE event = 'error' AND created_at >= now() - ($1::int * interval '1 day')
-         GROUP BY 1, 2, 3 ORDER BY 4 DESC LIMIT 20`,
+        `SELECT COALESCE(e.error_code, '未知') AS error_code, COALESCE(e.platform, '') AS platform,
+                COALESCE(e.event, '') AS event, count(*)::int AS count,
+                max(f.fixed_at) IS NOT NULL AS fixed, max(f.fixed_at) AS fixed_at
+         FROM usage_events e
+         LEFT JOIN error_fixes f
+           ON f.error_code = COALESCE(e.error_code, '未知')
+          AND f.platform = COALESCE(e.platform, '')
+          AND f.event = COALESCE(e.event, '')
+         WHERE e.event = 'error' AND e.created_at >= now() - ($1::int * interval '1 day')
+         GROUP BY 1, 2, 3 ORDER BY 4 DESC`,
         [days],
       ),
     ])
-    res.json({ ok: true, data: { lines, errors } })
+    const open = errors.filter((row) => !row.fixed)
+    const fixed = errors.filter((row) => row.fixed)
+    res.json({
+      ok: true,
+      data: {
+        lines,
+        errors: showFixed ? errors : open,
+        counts: {
+          openGroups: open.length,
+          openEvents: open.reduce((sum, row) => sum + (Number(row.count) || 0), 0),
+          fixedGroups: fixed.length,
+          fixedEvents: fixed.reduce((sum, row) => sum + (Number(row.count) || 0), 0),
+        },
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
+// 标记 / 取消标记某条错误为「已修复」；已修复的错误默认从错误列表里隐藏
+adminRouter.post('/quality/errors/fix', async (req, res, next) => {
+  try {
+    const errorCode = String(req.body?.error_code || '').trim().slice(0, 120)
+    const platform = String(req.body?.platform || '').trim().slice(0, 40)
+    const event = String(req.body?.event || 'error').trim().slice(0, 40) || 'error'
+    const fixed = req.body?.fixed !== false
+    if (!errorCode) return res.status(400).json({ ok: false, error: '错误内容不能为空' })
+    if (fixed) {
+      await query(
+        `INSERT INTO error_fixes (error_code, platform, event, fixed_at) VALUES ($1, $2, $3, now())
+         ON CONFLICT (error_code, platform, event) DO UPDATE SET fixed_at = now()`,
+        [errorCode, platform, event],
+      )
+    } else {
+      await query('DELETE FROM error_fixes WHERE error_code = $1 AND platform = $2 AND event = $3', [
+        errorCode,
+        platform,
+        event,
+      ])
+    }
+    res.json({ ok: true })
   } catch (error) {
     next(error)
   }
@@ -194,7 +240,7 @@ adminRouter.get('/content', async (req, res, next) => {
         `SELECT host, count(*)::int AS count
          FROM usage_events
          WHERE host IS NOT NULL AND host <> '' AND created_at >= now() - ($1::int * interval '1 day')
-         GROUP BY 1 ORDER BY 2 DESC LIMIT 20`,
+         GROUP BY 1 ORDER BY 2 DESC`,
         [days],
       ),
       many(
@@ -202,7 +248,7 @@ adminRouter.get('/content', async (req, res, next) => {
          FROM usage_events
          WHERE title IS NOT NULL AND title <> '' AND event IN ('parse', 'short_resolve', 'music_resolve')
            AND created_at >= now() - ($1::int * interval '1 day')
-         GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 30`,
+         GROUP BY 1, 2 ORDER BY 3 DESC`,
         [days],
       ),
       many(
@@ -210,7 +256,7 @@ adminRouter.get('/content', async (req, res, next) => {
          FROM usage_events
          WHERE event = 'music_search' AND title IS NOT NULL AND title <> ''
            AND created_at >= now() - ($1::int * interval '1 day')
-         GROUP BY 1 ORDER BY 2 DESC LIMIT 20`,
+         GROUP BY 1 ORDER BY 2 DESC`,
         [days],
       ),
     ])
@@ -268,11 +314,12 @@ adminRouter.get('/users', async (req, res, next) => {
          ) t GROUP BY bucket`,
       ),
       many(
-        `SELECT u.email, u.username, count(e.id)::int AS events
-         FROM usage_events e JOIN users u ON u.id = e.user_id
-         WHERE e.created_at >= now() - ($1::int * interval '1 day')
-         GROUP BY u.id, u.email, u.username
-         ORDER BY events DESC LIMIT 10`,
+        `SELECT u.email, u.username, u.created_at, count(e.id)::int AS events
+         FROM users u
+         LEFT JOIN usage_events e
+           ON e.user_id = u.id AND e.created_at >= now() - ($1::int * interval '1 day')
+         GROUP BY u.id, u.email, u.username, u.created_at
+         ORDER BY events DESC, u.created_at DESC`,
         [days],
       ),
     ])
