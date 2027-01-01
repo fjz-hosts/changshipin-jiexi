@@ -122,6 +122,14 @@ node tools\cdp-test11.mjs   # 切换平台 / 模式时暂停播放
 - GitHub push 一律带 `-c http.proxy= -c https.proxy=` 绕过失效代理，失败重试。
 - 不要用 PowerShell 5.1 无 BOM 写 `.ps1` / `使用说明.txt`；README 不带 BOM。
 - 版本号只改 `desktop\electron\package.json` 的 `version`；CI 会按 workflow 输入的版本号重新设置。
+- **发新版必须同步更新埋点版本白名单**：`server\src\telemetry-guard.js` 的 `OFFICIAL_VERSIONS` 里加上新版本号，再跑
+  `node skills\trae-site-infra\scripts\deploy.mjs` 重新部署服务端；否则新版客户端的上报会被当成未知版本丢弃。
+  临时可用环境变量 `TELEMETRY_EXTRA_VERSIONS=1.7.9,...` 追加，但不要把白名单做成“任意版本都放行”。
+- **埋点防伪**（服务端，2027-01-01 上线，1.7.9 起加请求签名）：
+  - 只接受 `OFFICIAL_VERSIONS` 里的版本；校验 installId（UUIDv4）/ os 标签 / Accept 头 / 事件时间戳（60 天内）/ 单批最多 100 条；
+  - **1.7.9+ 必须带请求签名**：`X-Tm-Ts`（毫秒时间戳，±5 分钟）、`X-Tm-Nonce`（16 字节随机 hex，服务端缓存防重放）、`X-Tm-Sign = HMAC-SHA256(key, `${ts}.${nonce}.${rawBody}`)`；验签用 `express.json({ verify })` 保存的原始请求体；密钥 `TELEMETRY_SIGN_KEY` 放 `server/.env`，同时写入 GitHub Actions secret（`release.yml` 构建前注入 `desktop/electron/src/telemetry-sign-key.js`），仓库里只留占位值；
+  - **不再设每日上报总量 / 每日下载量硬上限**（用户明确要求，避免误伤每天大量下载的正常用户）：已签名客户端只做分钟级 600 条 / 小时级 12000 条防脚本刷接口；老版本未签名客户端保留小时 1200 条 / 每日 20000 条的宽松上限，超限只丢该批、不拉黑；IP 级 每分钟 120 次请求、每小时 6000 条、每日 40000 条；
+  - 明显伪造特征才拉黑：单批 launch > 5 条、同一批里同事件同时间戳重复 > 20 条；另外已清理的伪造设备 / IP 保留在 `telemetry_blocklist`，后台统计统一过滤。
 - **画质补齐已撤掉（1.7.4 起，用户明确要求）**：`mediakit-cli` 的云端鉴权只接受豆包工作派发任务时注入的运行时环境变量，普通启动的客户端拿不到，界面只会一直显示未就绪。相关入口、`src\enhance.js`、单测、IPC / preload 接口和 `tools\cdp-test12.mjs` 都已删除，**不要再恢复画质补齐入口、mediakit-cli 桥接或本地 ffmpeg 放大**。安装包不内置 ffmpeg，也不依赖 mediakit-cli。
   旧版下载记录里的 `own` 标记（补齐成片）仍保留删除兼容：`short:download:remove` / `clear` 通过它允许删除下载目录外的自家成片，别删这段逻辑。
 - 发版记录同步更新：`README.md` 的更新记录、`项目开发交接文档.md` 的版本历史/安装路径/Release 链接。

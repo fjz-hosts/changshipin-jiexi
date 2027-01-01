@@ -12,7 +12,8 @@ const app = express()
 
 app.set('trust proxy', 1)
 app.disable('x-powered-by')
-app.use(express.json({ limit: '512kb' }))
+// verify 回调保存原始请求体，埋点验签必须对原始 JSON 字符串计算 HMAC
+app.use(express.json({ limit: '512kb', verify: (req, _res, buf) => { req.rawBody = buf } }))
 
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -42,7 +43,7 @@ app.use((req, res, next) => {
   }
   if (req.path.startsWith('/api/')) {
     res.setHeader('Access-Control-Allow-Origin', '*')
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Tm-Ts, X-Tm-Nonce, X-Tm-Sign')
     res.setHeader('Access-Control-Allow-Methods', 'GET, PUT, DELETE, POST, OPTIONS')
     if (req.method === 'OPTIONS') return res.sendStatus(204)
   }

@@ -5,6 +5,7 @@ const os = require('os')
 const path = require('path')
 const crypto = require('crypto')
 const { safeStorage, nativeImage, dialog } = require('electron')
+const { signTelemetryRequest } = require('./telemetry-sign')
 
 const REQUEST_TIMEOUT = 12000
 const HEARTBEAT_MS = 60 * 1000
@@ -241,13 +242,18 @@ class AccountManager {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeout)
     try {
+      const rawBody = body === undefined ? undefined : JSON.stringify(body)
       const headers = { Accept: 'application/json' }
-      if (body !== undefined) headers['Content-Type'] = 'application/json'
+      if (rawBody !== undefined) headers['Content-Type'] = 'application/json'
       if (auth && this.token) headers.Authorization = `Bearer ${this.token}`
+      // 埋点上报带请求签名（1.7.9 起服务端强制验签）
+      if (rawBody !== undefined && pathname.startsWith('/api/telemetry/')) {
+        Object.assign(headers, signTelemetryRequest(rawBody))
+      }
       const response = await fetch(`${this.apiBase}${pathname}`, {
         method,
         headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: rawBody,
         signal: controller.signal,
       })
       let data = null

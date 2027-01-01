@@ -51,6 +51,20 @@ jobs:
           $text = [regex]::Replace($text, '("version"\s*:\s*")[^"]*(")', ('${1}${{ inputs.version }}${2}'), 1)
           [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
 
+      - name: Inject telemetry signing key
+        shell: pwsh
+        env:
+          TM_KEY: ${{ secrets.TELEMETRY_SIGN_KEY }}
+        run: |
+          if (-not $env:TM_KEY) {
+            Write-Host '::warning::未配置 TELEMETRY_SIGN_KEY，客户端将使用仓库内占位密钥'
+            exit 0
+          }
+          $path = 'desktop/electron/src/telemetry-sign-key.js'
+          $content = "'use strict'`n`n// 由 GitHub Actions 构建时注入（secret: TELEMETRY_SIGN_KEY）`nmodule.exports = '" + $env:TM_KEY.Replace("'", "''") + "'`n"
+          [System.IO.File]::WriteAllText($path, $content, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host '已注入埋点签名密钥'
+
       - name: Build installer (NSIS x64)
         working-directory: desktop/electron
         run: npx electron-builder --win nsis --x64 --publish never

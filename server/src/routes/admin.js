@@ -6,6 +6,11 @@ export const adminRouter = express.Router()
 
 adminRouter.use(authRequired, adminRequired)
 
+// 被拉黑的伪造设备不参与后台统计（双保险：正常它们在写入前就被拦掉或已归档清理）
+function notBlocked(alias = 'usage_events') {
+  return `NOT EXISTS (SELECT 1 FROM telemetry_blocklist b WHERE b.kind = 'install' AND b.key = ${alias}.install_id)`
+}
+
 function clampDays(value, fallback = 30) {
   const days = Number(value)
   if (!Number.isFinite(days)) return fallback
@@ -19,28 +24,29 @@ adminRouter.get('/me', (req, res) => {
 adminRouter.get('/overview', async (_req, res, next) => {
   try {
     const [online, dau, logins, newUsers, todayEvents, versions, feedbackToday, feedbackPending, totals] = await Promise.all([
-      one("SELECT count(*)::int AS n FROM devices WHERE last_seen > now() - interval '5 minutes'"),
-      one('SELECT count(DISTINCT install_id)::int AS n FROM usage_events WHERE created_at >= current_date'),
+      one("SELECT count(*)::int AS n FROM devices WHERE last_seen > now() - interval '5 minutes' AND NOT EXISTS (SELECT 1 FROM telemetry_blocklist b WHERE b.kind = 'install' AND b.key = devices.install_id)"),
+      one(`SELECT count(DISTINCT install_id)::int AS n FROM usage_events WHERE created_at >= current_date AND ${notBlocked()}`),
       one("SELECT count(*)::int AS n FROM user_login_logs WHERE success = true AND created_at >= current_date"),
       one('SELECT count(*)::int AS n FROM users WHERE created_at >= current_date'),
       many(
         `SELECT event, count(*)::int AS total, count(*) FILTER (WHERE result = 'ok')::int AS ok,
                 avg(duration_ms)::int AS avg_ms
          FROM usage_events
-         WHERE created_at >= current_date
+         WHERE created_at >= current_date AND ${notBlocked()}
          GROUP BY event`,
       ),
       many(
         `SELECT COALESCE(version, '未知') AS version, count(*)::int AS count
          FROM devices WHERE last_seen > now() - interval '7 days'
+           AND NOT EXISTS (SELECT 1 FROM telemetry_blocklist b WHERE b.kind = 'install' AND b.key = devices.install_id)
          GROUP BY 1 ORDER BY 2 DESC`,
       ),
       one('SELECT count(*)::int AS n FROM feedback WHERE created_at >= current_date'),
       one('SELECT count(*)::int AS n FROM feedback WHERE status = 0'),
       Promise.all([
         one('SELECT count(*)::int AS n FROM users'),
-        one('SELECT count(*)::int AS n FROM devices'),
-        one('SELECT count(*)::int AS n FROM usage_events'),
+        one("SELECT count(*)::int AS n FROM devices WHERE NOT EXISTS (SELECT 1 FROM telemetry_blocklist b WHERE b.kind = 'install' AND b.key = devices.install_id)"),
+        one(`SELECT count(*)::int AS n FROM usage_events WHERE ${notBlocked()}`),
       ]),
     ])
 
@@ -111,7 +117,7 @@ adminRouter.get('/trend', async (req, res, next) => {
                   count(*) FILTER (WHERE event = 'error')::int AS errors,
                   avg(duration_ms)::int AS avg_ms
            FROM usage_events
-           WHERE created_at >= current_date - ($1::int - 1)
+           WHERE created_at >= current_date - ($1::int - 1) AND ${notBlocked()}
            GROUP BY 1
          ) e ON e.day = d.day
          ORDER BY d.day`,
@@ -143,7 +149,7 @@ adminRouter.get('/platforms', async (req, res, next) => {
               count(*)::int AS total, count(*) FILTER (WHERE result = 'ok')::int AS ok,
               avg(duration_ms)::int AS avg_ms
        FROM usage_events
-       WHERE created_at >= now() - ($1::int * interval '1 day')
+       WHERE created_at >= now() - ($1::int * interval '1 day') AND ${notBlocked()}
        GROUP BY 1, 2, 3
        ORDER BY total DESC`,
       [days],
@@ -167,7 +173,7 @@ adminRouter.get('/quality', async (req, res, next) => {
                 avg(duration_ms)::int AS avg_ms
          FROM usage_events
          WHERE event IN ('parse', 'short_resolve', 'music_resolve')
-           AND created_at >= now() - ($1::int * interval '1 day')
+           AND created_at >= now() - ($1::int * interval '1 day') AND ${notBlocked()}
          GROUP BY 1 ORDER BY total DESC`,
         [days],
       ),
@@ -180,7 +186,7 @@ adminRouter.get('/quality', async (req, res, next) => {
            ON f.error_code = COALESCE(e.error_code, '未知')
           AND f.platform = COALESCE(e.platform, '')
           AND f.event = COALESCE(e.event, '')
-         WHERE e.event = 'error' AND e.created_at >= now() - ($1::int * interval '1 day')
+         WHERE e.event = 'error' AND e.created_at >= now() - ($1::int * interval '1 day') AND ${notBlocked('e')}
          GROUP BY 1, 2, 3 ORDER BY 4 DESC`,
         [days],
       ),
@@ -239,7 +245,7 @@ adminRouter.get('/content', async (req, res, next) => {
       many(
         `SELECT host, count(*)::int AS count
          FROM usage_events
-         WHERE host IS NOT NULL AND host <> '' AND created_at >= now() - ($1::int * interval '1 day')
+         WHERE host IS NOT NULL AND host <> '' AND created_at >= now() - ($1::int * interval '1 day') AND ${notBlocked()}
          GROUP BY 1 ORDER BY 2 DESC`,
         [days],
       ),
@@ -247,7 +253,7 @@ adminRouter.get('/content', async (req, res, next) => {
         `SELECT title, COALESCE(platform, '') AS platform, count(*)::int AS count
          FROM usage_events
          WHERE title IS NOT NULL AND title <> '' AND event IN ('parse', 'short_resolve', 'music_resolve')
-           AND created_at >= now() - ($1::int * interval '1 day')
+           AND created_at >= now() - ($1::int * interval '1 day') AND ${notBlocked()}
          GROUP BY 1, 2 ORDER BY 3 DESC`,
         [days],
       ),
@@ -255,7 +261,7 @@ adminRouter.get('/content', async (req, res, next) => {
         `SELECT title AS keyword, count(*)::int AS count
          FROM usage_events
          WHERE event = 'music_search' AND title IS NOT NULL AND title <> ''
-           AND created_at >= now() - ($1::int * interval '1 day')
+           AND created_at >= now() - ($1::int * interval '1 day') AND ${notBlocked()}
          GROUP BY 1 ORDER BY 2 DESC`,
         [days],
       ),

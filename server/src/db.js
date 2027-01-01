@@ -175,6 +175,15 @@ CREATE TABLE IF NOT EXISTS error_fixes (
   PRIMARY KEY (error_code, platform, event)
 );
 
+-- 埋点防伪黑名单：被判定为伪造上报 / 刷量的设备 install_id（kind='install'）或来源 IP（kind='ip'）
+CREATE TABLE IF NOT EXISTS telemetry_blocklist (
+  kind text NOT NULL,
+  key text NOT NULL,
+  reason text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (kind, key)
+);
+
 -- 老库平滑升级：列不存在时补上
 ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version integer NOT NULL DEFAULT 0;
 ALTER TABLE feedback ADD COLUMN IF NOT EXISTS context jsonb;

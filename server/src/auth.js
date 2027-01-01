@@ -120,14 +120,14 @@ export async function authOptional(req, _res, next) {
 
 const memoryBuckets = new Map()
 
-function memoryLimit(key, limit, windowMs) {
+function memoryLimit(key, limit, windowMs, amount = 1) {
   const now = Date.now()
   const list = (memoryBuckets.get(key) || []).filter((time) => now - time < windowMs)
-  if (list.length >= limit) {
+  if (list.length + amount > limit) {
     memoryBuckets.set(key, list)
     return false
   }
-  list.push(now)
+  for (let i = 0; i < amount; i += 1) list.push(now)
   memoryBuckets.set(key, list)
   if (memoryBuckets.size > 5000) {
     for (const [k, times] of memoryBuckets) {
@@ -138,25 +138,26 @@ function memoryLimit(key, limit, windowMs) {
 }
 
 // 固定窗口限流：计数落在 rate_limits 表里，多实例 / 重启后依然有效。
-// 数据库不可用时退回进程内计数，避免整站因为限流表故障而不可用。
-export async function rateLimit(key, limit, windowMs) {
+// amount 用于按事件条数计权重（配额）；数据库不可用时退回进程内计数，避免整站因为限流表故障而不可用。
+export async function rateLimit(key, limit, windowMs, amount = 1) {
+  const add = Math.max(1, Math.min(500, Math.round(Number(amount) || 1)))
   const windowStart = new Date(Math.floor(Date.now() / windowMs) * windowMs)
   try {
     const row = await one(
-      `INSERT INTO rate_limits (key, window_start, hits) VALUES ($1, $2, 1)
+      `INSERT INTO rate_limits (key, window_start, hits) VALUES ($1, $2, $3)
        ON CONFLICT (key) DO UPDATE SET
-         hits = CASE WHEN rate_limits.window_start = EXCLUDED.window_start THEN rate_limits.hits + 1 ELSE 1 END,
+         hits = CASE WHEN rate_limits.window_start = EXCLUDED.window_start THEN rate_limits.hits + EXCLUDED.hits ELSE EXCLUDED.hits END,
          window_start = EXCLUDED.window_start
        RETURNING hits`,
-      [String(key).slice(0, 200), windowStart],
+      [String(key).slice(0, 200), windowStart, add],
     )
     if (Math.random() < 0.02) {
       await one("DELETE FROM rate_limits WHERE window_start < now() - interval '1 day'")
     }
-    return Number(row?.hits || 1) <= limit
+    return Number(row?.hits || add) <= limit
   } catch (error) {
     console.error('[auth] 限流落库失败，改用内存限流：', error?.message || error)
-    return memoryLimit(key, limit, windowMs)
+    return memoryLimit(key, limit, windowMs, add)
   }
 }
 
